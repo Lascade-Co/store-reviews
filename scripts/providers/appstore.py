@@ -8,7 +8,7 @@ workflow via reply_to_review().
 import logging
 import os
 
-from common.ai_reply import generate_suggested_replies
+from common.ai_reply import generate_suggested_replies, vet_for_autosend
 from common.jwt_generator import generate_token
 from common.rag import retrieve_examples
 from common.review_sync import collect_new_reviews
@@ -143,6 +143,13 @@ def _review_id(review: dict) -> str:
     return review["id"]
 
 
+# Per-run cache of the rich generation items (review context + RAG examples)
+# built in _suggest_batch, keyed by review id, so _vet_autosend can judge and
+# regenerate WITHOUT a second RAG retrieval. Populated then read within one
+# collect_new_reviews pass (same process); harmlessly overwritten each run.
+_BATCH_ITEMS: dict[str, dict] = {}
+
+
 def _suggest_batch(new_reviews: list[dict]) -> dict[str, str]:
     """RAG-gate each new review, then one Codex call → {review_id: reply_text}.
 
@@ -157,7 +164,8 @@ def _suggest_batch(new_reviews: list[dict]) -> dict[str, str]:
         attr = review.get("attributes", {})
         rating = attr.get("rating", 0)
         body = str(attr.get("body") or "").strip() or "No review text provided."
-        examples = retrieve_examples(body, app=app, type=app_type, rating=rating)
+        lang = str(attr.get("territory") or "").strip()  # Apple exposes territory, not language
+        examples = retrieve_examples(body, app=app, type=app_type, rating=rating, lang=lang)
         if not examples:
             continue  # gate closed → no suggestion → manual (seeds the corpus)
         items.append(
@@ -175,9 +183,18 @@ def _suggest_batch(new_reviews: list[dict]) -> dict[str, str]:
         len(items),
         len(new_reviews),
     )
+    _BATCH_ITEMS.clear()
+    _BATCH_ITEMS.update({item["id"]: item for item in items})
     if not items:
         return {}
     return generate_suggested_replies(items)
+
+
+def _vet_autosend(drafts: dict[str, str]) -> dict[str, str]:
+    """Approve drafts safe to auto-send (judge + regenerate loop). Reuses the
+    cached generation items so the judge/regeneration needs no second retrieval."""
+    items = [dict(_BATCH_ITEMS[rid], reply=text) for rid, text in drafts.items() if rid in _BATCH_ITEMS]
+    return vet_for_autosend(items)
 
 
 def normalize_entry(review: dict, suggested_reply: str | None) -> dict:
@@ -256,5 +273,6 @@ def run_appstore_collect() -> tuple[list[dict], dict]:
         suggestion_generator=_suggest_batch,
         reply_sender=lambda review_id, text: reply_to_review(token, review_id, text),
         auto_reply_enabled=env_flag("APP_AUTO_REPLY"),
+        autosend_vetter=_vet_autosend,
     )
     return entries, state

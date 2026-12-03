@@ -236,6 +236,9 @@ class NotifySlackMessageTests(unittest.TestCase):
         self.assertIn("*New Reviews:* 3", text)
         self.assertIn("*Auto-replied:* 1", text)
         self.assertIn("*Needs manual reply:* 2", text)
+        # Links to the single combined dashboard root — never a per-app ?app= link.
+        self.assertIn("*Dashboard:* https://x.example/", text)
+        self.assertNotIn("?app=", text)
 
     def test_no_message_when_no_new_reviews(self):
         with patch("common.publish.SlackClient") as slack:

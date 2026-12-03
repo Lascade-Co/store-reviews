@@ -8,6 +8,12 @@ Rules (a review is kept only if it is still "active"):
   - replied:   keep for REPLY_EDIT_WINDOW_DAYS after the reply, then drop
   - un-replied: keep for OPEN_POLL_WINDOW_DAYS after it was posted, then drop
 
+Both windows are 7 days, so a replied review (including an auto-replied one, which
+stays on the dashboard with its badge) and an un-replied one age out on the same
+schedule. Manual dashboard replies still leave the dashboard immediately
+(``publish._entry_is_pending`` drops them on the reply hash); this window only
+governs how long the entry lingers in state / how long an auto-reply stays shown.
+
 ``prune_inactive`` is called by ``state_manager.prune_and_save`` just before the
 R2 write — AFTER any merge, so the union can't resurrect a pruned entry.
 """
@@ -16,7 +22,7 @@ from datetime import datetime, timezone
 
 
 OPEN_POLL_WINDOW_DAYS = 7
-REPLY_EDIT_WINDOW_DAYS = 2
+REPLY_EDIT_WINDOW_DAYS = 7
 
 
 def _age_days(timestamp: object, now: datetime) -> float:
@@ -41,7 +47,7 @@ def prune_inactive(state: dict, now: datetime) -> dict:
             continue
         if entry.get("replied_at"):
             if _age_days(entry.get("replied_at"), now) <= REPLY_EDIT_WINDOW_DAYS:
-                kept[review_id] = entry  # replied recently → keep briefly
+                kept[review_id] = entry  # replied within the window → keep (auto-replies stay shown)
         else:
             if _age_days(entry.get("posted_at"), now) <= OPEN_POLL_WINDOW_DAYS:
                 kept[review_id] = entry  # open & recent → keep on the dashboard

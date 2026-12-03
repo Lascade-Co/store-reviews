@@ -64,16 +64,23 @@ def consolidate(pending, *, embed_fn, upsert_fn, delete_pending_fn) -> tuple[int
 def main() -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     pending = corpus.list_pending()
-    if not pending:
+    if pending:
+        LOG.info("Consolidating %d pending corpus file(s)", len(pending))
+        consolidate(
+            pending,
+            embed_fn=embeddings.embed_texts,
+            upsert_fn=corpus.upsert,
+            delete_pending_fn=corpus.delete_pending,
+        )
+    else:
         LOG.info("No pending corpus files; nothing to consolidate")
-        return 0
-    LOG.info("Consolidating %d pending corpus file(s)", len(pending))
-    consolidate(
-        pending,
-        embed_fn=embeddings.embed_texts,
-        upsert_fn=corpus.upsert,
-        delete_pending_fn=corpus.delete_pending,
-    )
+    # Refresh the dashboard "View corpus" snapshot whether or not anything was
+    # folded in — keeps corpus.json fresh and creates it on first run. Best-effort:
+    # a snapshot failure must not fail the sync.
+    try:
+        corpus.publish_snapshot()
+    except Exception:
+        LOG.warning("Could not publish corpus snapshot; the viewer may be stale", exc_info=True)
     return 0
 
 

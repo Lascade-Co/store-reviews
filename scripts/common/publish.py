@@ -79,16 +79,26 @@ def download_current(app_code: str) -> dict | None:
     return decode_payload(response["Body"].read().decode("utf-8"))
 
 
-def upload(payload: dict, app_code: str) -> None:
+def put_json(key: str, payload: dict) -> None:
+    """Write a JSON object to an R2 key (no-cache, UTF-8).
+
+    The single place that uploads a dashboard JSON file to R2 — reused by the
+    per-app data file (``upload``) and the dashboard index (``publish_index``),
+    so the content type and cache policy stay identical.
+    """
     client = _r2_client()
     client.put_object(
         Bucket=_require_env("R2_BUCKET"),
-        Key=_object_key(app_code),
+        Key=key,
         Body=encode_payload(payload).encode("utf-8"),
         ContentType="application/json; charset=utf-8",
         # The page must always see the latest upload through the fixed URL.
         CacheControl="no-cache",
     )
+
+
+def upload(payload: dict, app_code: str) -> None:
+    put_json(_object_key(app_code), payload)
     LOG.info("Uploaded dashboard data file for %s (%d pending review(s))", app_code, len(payload.get("reviews", [])))
 
 
@@ -101,7 +111,7 @@ def _entry_is_pending(entry: dict, states: dict) -> bool:
     if not isinstance(review, dict):
         return False  # pruned/expired
     if review.get("auto_replied"):
-        return True  # keep showing with the "Auto replied" badge until pruned (~2 days)
+        return True  # keep showing with the "Auto replied" badge until pruned (~7 days)
     if review.get("last_sent_reply_hash"):
         return False  # replied via the dashboard — never shown again
     if any(key.endswith("_reply_sent") and value for key, value in review.items()):
@@ -166,7 +176,13 @@ def build_list(
 
 
 def notify_slack(new_count: int, app_details: dict, auto_count: int = 0) -> None:
-    """One message per run, only when new reviews arrived."""
+    """One message per run, only when new reviews arrived.
+
+    The link points at the single combined dashboard (its root) — not a per-app
+    URL. The dashboard lists every app in a left rail with unread badges, so one
+    link covers them all; the message still names the app + counts so the team
+    knows which app to open.
+    """
     if new_count <= 0:
         return
     site = os.environ.get("SITE_BASE_URL", "").strip().rstrip("/")
@@ -189,7 +205,7 @@ def notify_slack(new_count: int, app_details: dict, auto_count: int = 0) -> None
             f"*New Reviews:* {new_count}\n"
             f"*Auto-replied:* {auto_count}\n"
             f"*Needs manual reply:* {manual_count}\n"
-            f"*Review URL:* {site}/?app={app_code}\n"
+            f"*Dashboard:* {site}/\n"
             f"⠀\n"
 
         )

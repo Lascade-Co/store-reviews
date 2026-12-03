@@ -203,9 +203,14 @@ def _save_with_retry(provider: str, state: dict, before_put=None) -> None:
             LOG.debug("Saved %s state to %s", provider, key)
             return
         except Exception as exc:
-            if not _is_precondition_failed(exc):
+            # A precondition failure is the normal "another writer won the race"
+            # signal. Some S3-compatible backends instead answer an If-Match PUT
+            # against a concurrently-DELETED object with NoSuchKey/404; treat that
+            # the same way — the re-read below finds it missing and recreates it via
+            # If-None-Match, rather than failing the whole run.
+            if not (_is_precondition_failed(exc) or _is_missing(exc)):
                 raise
-            # Another writer got there first: re-read, merge, retry.
+            # Another writer got there first (or deleted it): re-read, merge, retry.
             try:
                 fresh = client.get_object(Bucket=bucket, Key=key)
                 remote = _parse_and_migrate(fresh["Body"].read().decode("utf-8"), key)

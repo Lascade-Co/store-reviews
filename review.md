@@ -100,12 +100,13 @@ App Store / Google Play
         │                                 gate passes → Codex drafts a reply
         │                                 gate fails  → no draft (goes to a human)
         │           review data + any draft written to storage (Cloudflare R2)
-        │           if the app opted into autoreply → the gated draft is sent now
+        │           if autoreply → draft is judged + (re)vetted, sent only if approved
         ▼
-  Slack notification  ──►  App Code / App Name / New Reviews: N / Review URL: <dashboard>/?app=<appcode>
+  Slack notification  ──►  App Code / App Name / New Reviews: N / Dashboard: <dashboard>/
         │
         ▼
-  Web Dashboard  ──►  developer reviews, edits, or rewrites the reply → clicks Reply
+  Web Dashboard  ──►  all apps in a left rail (unread badges); pick one, review,
+        │            edit, or rewrite the reply → clicks Reply
         │
         ▼
   Reply Workflow  ──►  publishes the reply to the App Store / Google Play
@@ -157,12 +158,25 @@ reviewing a batch. Each reply is still sent independently, so one failure doesn'
 dashboard asks for a personal token, which is stored only in *your* browser. You create it once. →
 See [GitHub Token](#github-token).
 
-Two extra dashboard controls manage the learning corpus directly (see
+Two dashboard controls work with the learning corpus (see
 [The RAG corpus](#the-rag-corpus-the-knowledge-base)):
 
 - **Feed examples** — add review→reply example pairs to the corpus immediately (useful for seeding or
-  testing before any real replies exist).
-- **Clear corpus** — drop the whole corpus table (reset to a cold start).
+  testing before any real replies exist). The feed job embeds and upserts into the LanceDB table right
+  away — it does **not** write a pending file.
+- **View corpus** — open the corpus viewer (`?view=corpus`): a searchable/filterable table of every
+  stored review→reply example, served from the public `corpus.json` snapshot (including each row's
+  embedding vector, viewable in an inspector). Each row can
+  be **edited** (re-embeds + upserts by key via `action=edit`) or **deleted** (removes one row by key via
+  `action=delete`) — both token-gated like Feed/Reply, and both re-publish the snapshot.
+
+> The old **Clear corpus** button was removed from the dashboard (per-row **delete** replaces it). The
+> `clear` action still exists in `corpus_action.py` for a manual `workflow_dispatch` (emergency full
+> reset), but it is no longer one click away in the UI.
+
+The reply-review workflow now routes five actions: `reply`, `feed`, `edit`, `clear`, `delete`. `feed`/`edit`
+run in the embedding job (they re-embed); `clear`/`delete` run in the lean no-model job. All corpus
+actions re-publish `corpus.json`.
 
 ---
 
@@ -177,8 +191,9 @@ All current, documented behaviour of the system:
 - **Deduplication:** every review is shown **once**. A permanent record (`posted_ids`) ensures that
   even edited or re-appearing reviews never show again after they've been handled.
 - **Unreplied reviews:** stay on the dashboard for **7 days**, then expire from the active set.
-- **After replying:** the review is marked replied and removed from the dashboard (a replied thread is
-  kept for a **2-day** edit window so a human can replace the reply).
+- **After replying:** a **manual** reply is marked replied and removed from the dashboard immediately;
+  an **auto-reply** stays shown with its "Auto replied" badge for **7 days** (same window as unreplied),
+  then expires. The replied entry lingers in state for the same 7 days.
 - **Replies are suggestions by default:** a reply is published only when a developer clicks **Reply** —
   **unless** the app set `autoreply: true`, in which case a gated draft is sent automatically.
 - **AI suggestion is gated:** a draft is produced only when RAG finds **≥ 5** similar past human
@@ -296,8 +311,9 @@ up the new app on its next run. No trigger workflow, no dispatch token, no code 
   from the **same type**, so similar reviews across apps of the same category share precedent.
 
 - **`autoreply`** — `false` (default) drafts the reply for a human to approve on the dashboard; `true`
-  auto-sends any reply the RAG gate produced. Leave it `false` unless you explicitly want hands-off
-  sending for that app.
+  auto-sends a gated draft **only after it clears the judge-backed vetting loop** (see
+  [Send decision](#send-decision-auto-reply-vetting)). Leave it `false` unless you explicitly want
+  hands-off sending for that app.
 
 To stop syncing an app, remove its object; its `state/<appcode>/` objects on R2 stay untouched.
 
@@ -418,11 +434,16 @@ fans out over every app in [`apps.json`](apps.json) and processes each as a para
   5. If the app set `autoreply: true`, sends any gated draft to the store immediately (marked
      `auto_replied`).
   6. Uploads the app's pending-review file `<appcode>.json` to Cloudflare R2.
-  7. Posts one Slack notification to the app's channel (notify-only, with the dashboard link).
+  7. Posts one Slack notification to the app's channel (notify-only, linking to the combined dashboard).
   8. Prunes inactive reviews and saves state back to R2.
-- **`consolidate-corpus`** (one job for the whole run, after all `sync` jobs) folds the human replies
-  captured during reply runs into the RAG corpus — it is the **only** writer of the vector table (see
-  [The learning loop](#the-learning-loop)).
+- **`publish-index`** (one job for the whole run, after all `sync` jobs) writes `index.json` — one row
+  per app plus an unread-badge count — so the combined dashboard loads its left rail in a single fetch.
+  Single writer (no race): it just reads each app's already-published `<appcode>.json` back from R2 and
+  summarises them (it does **not** touch the embedding model or the corpus).
+- **`consolidate-corpus`** (one job for the whole run, **before** the `sync` matrix — sync `needs` it)
+  folds the human replies captured during reply runs into the RAG corpus **before** this run's
+  retrieval reads it, so there is no one-run lag. It is the **only** writer of the vector table and runs
+  alone ahead of the matrix readers (see [The learning loop](#the-learning-loop)).
 
 A platform whose keys are absent from `/reviews` is skipped (logs "not configured"). Runs can also be
 triggered manually via **Run workflow** — with an `app_code` for one app, or empty for all. See
@@ -442,8 +463,13 @@ text, never the database.
   Cloudflare Vectorize (a hosted product we deliberately avoid).
 - One row per past **human** review→reply pair, with its embedding and metadata (`app`, `type`,
   `store`, `rating`, `lang`, …). The columns are listed in `r2-path.md`.
-- Rows arrive two ways: the dashboard **Feed examples** action (manual seeding), and the
-  **consolidation** job draining pending files written whenever a human sends a reply.
+- Rows arrive two ways: the dashboard **Feed examples** action (which embeds + upserts **immediately**
+  in the feed job), and the **consolidation** job draining pending files written whenever a human sends
+  a reply (so a dashboard reply becomes an example on the *next* sync, not instantly).
+- After every table write — consolidation and the feed/edit/clear/delete actions — `corpus.publish_snapshot()`
+  re-writes the public `corpus.json` (every row **including** its 1024-float embedding vector, which the
+  viewer can inspect) that the **View corpus** page reads. The vector adds ~10 KB/row; fine for the
+  current small corpus, droppable from `_SNAPSHOT_COLUMNS` if it grows large.
 
 ### Embeddings (how "similar" is measured)
 
@@ -458,10 +484,17 @@ For each new review (`scripts/common/rag.py`):
 
 1. Short-circuits (no draft) if the review is empty or the corpus is empty (cold start).
 2. Embeds the review and searches for nearest past replies **in the same rating band** (`neg` ≤2,
-   `mid` =3, `pos` ≥4) **and same `type`**, preferring the **same app**.
+   `mid` =3, `pos` ≥4) **and same `type`**, preferring the **same language**, then the **same app**.
+   The preference ladder is: same app+lang → any app+lang → same app → any app.
 3. **Gate:** returns examples only when **≥ K** of them clear the similarity **threshold** — defaults
-   `K = 5` (`RAG_MIN_EXAMPLES`) and `threshold = 0.90` cosine (`RAG_SIMILARITY_THRESHOLD`). Below the
+   `K = 5` (`RAG_MIN_EXAMPLES`) and `threshold = 0.90` cosine (`RAG_SIMILARITY_THRESHOLD`). It first
+   tries **same-language** precedent and **widens to any language** only if fewer than `K` qualify —
+   BGE-M3 is cross-lingual, so a same-meaning reply in another language can still match; the prompt
+   then borrows only its tone/structure and still replies in the review's own language. Below the
    bar → no examples → **no AI draft**, and the review goes to a human (which then seeds the corpus).
+   (The `lang` column is a true language code for Google Play but a territory for the App Store, where
+   Apple exposes no review language — so there "same language" is a same-territory proxy, never a
+   hard filter: it only reorders within the gate, never relaxes it.)
 
 This strictness avoids a **cold-start echo chamber** and keeps every generated reply anchored to real
 human precedent. Retrieval is always optional — any failure logs and proceeds without examples.
@@ -476,14 +509,36 @@ human precedent. Retrieval is always optional — any failure logs and proceeds 
 - The prompt: match the voice of the attached human examples, reply in the review's language, be warm
   and concise, **never** promise refunds/compensation or invent facts, redirect booking/payment issues
   to the travel provider, and stay ≤340 characters.
+- **Model + effort per role:** generation and judging run on **separate** models so the judge isn't
+  grading its own model. Defaults (in `ai_reply.py`): generation `gpt-6.2-sol` @ `medium`, judge
+  `gpt-6.2-astra` @ `medium`. Override without code via Actions variables `CODEX_MODEL` /
+  `CODEX_REASONING_EFFORT` (generation) and `CODEX_JUDGE_MODEL` / `CODEX_JUDGE_EFFORT` (judge); passed
+  to `codex exec` as `-m <model> -c model_reasoning_effort="<effort>"`.
 - **Failure-safe:** missing auth, a Codex error, a timeout, or bad output all log a warning and the
   review is published **without** a suggestion. The sync never fails because the AI is unavailable.
 
-### Send decision
+### Send decision (auto-reply vetting)
 
 Whether a draft is **sent automatically** is decided *after* generation by the per-app **`autoreply`**
-flag — not by the model. `autoreply: true` auto-sends the gated draft; `false` shows it on the
-dashboard for a human.
+flag — not by the model. `autoreply: false` (default) just shows the draft on the dashboard for a
+human. `autoreply: true` does **not** send the draft blindly; it must first clear the **vetting loop**
+(`ai_reply.vet_for_autosend`):
+
+1. **Judge** — a *second, independent* Codex call (`judge_replies`) scores the draft against the
+   send-safety rules (right language, actually addresses the review, no invented facts/refunds/dates,
+   redirects booking issues to the provider, tone fits the rating, ≤340 chars) and returns
+   `PASS`/`FAIL` + violations. Independent (fresh prompt, no generation context) so it is not grading
+   its own reasoning.
+2. **Regenerate on FAIL** — the draft is re-generated **with the judge's violations fed back** (reusing
+   the generation path, so it keeps the RAG voice), then re-judged. Up to **`VET_MAX_ATTEMPTS` = 3**
+   rounds.
+3. **Deterministic backstop** — even a judge-PASS reply is held if it trips `reply_is_safe_to_autosend`
+   (money, promises, dates), so those always reach a human.
+4. **Fail safe** — anything still failing after 3 rounds, tripping the guard, or hit by a Codex/judge
+   outage is **held** (stays a dashboard draft). The vetter approves nothing it is unsure of; only an
+   approved (possibly revised) reply is sent, and that revised text — not the original draft — is what
+   gets recorded. The judge adds at most 3 extra Codex calls per auto-send candidate (negligible at
+   this volume).
 
 ### The learning loop
 
@@ -493,16 +548,34 @@ When a human writes or edits a reply and sends it from the dashboard, `post_repl
 file. **Only human replies seed the corpus** (AI-accepted or auto-sent ones never do) — the
 echo-chamber rule — so the corpus only ever grows from real human writing.
 
+`consolidate-corpus` runs **first in the run, before the per-app `sync` matrix** (sync `needs` it), so
+the replies accumulated since the last run are folded in **before** this run's retrieval queries the
+table — a reply sent from the dashboard becomes a usable style example on the **very next** sync, with
+no one-run lag. It is still the **only** writer of the table and runs alone before the matrix readers,
+so the single-writer guarantee is unchanged. The `sync` matrix is gated with `if: always()`, so a
+consolidation failure never blocks the core review sync: retrieval simply falls back to the previous
+corpus state (or to manual drafts) for that run.
+
 ## Dashboard
 
 The web dashboard lives in **`dashboard/`** (Vite + React, deployed to **Cloudflare Pages**
-through the central `Lascade-Co/actions` repository). It reads each app's pending-review file
-(`<appcode>.json`) from Cloudflare R2's public domain and renders the reviews with their suggested
-replies (showing the app's `appname` and `appcode`). A developer edits or rewrites a reply and clicks
-**Reply**, which triggers the [Reply Workflow](#reply-workflow) via the GitHub API using their
-browser-stored [GitHub token](#github-token) — passing the `appcode`, which the reply workflow maps
-back to the `infisical_slug` via apps.json. The dashboard link used in Slack comes from the
-`SITE_BASE_URL` secret, and the app is selected by the `?app=<appcode>` query parameter.
+through the central `Lascade-Co/actions` repository). It is a **single combined dashboard for every
+app** (WhatsApp-web style): a **left rail** lists all apps with an unread badge, and clicking one shows
+that app's reviews and reply boxes on the right.
+
+- **The rail** loads from **`index.json`** in one fetch (written by the `publish-index` job — one row
+  per app: `appcode`, `appname`, `pending` count). See [Review Sync](#review-sync).
+- **Each app's reviews** are then **lazy-loaded** from its `<appcode>.json` file on R2's public domain
+  only when the app is selected (and cached in the browser), so opening the dashboard is one small fetch,
+  not one per app.
+
+A developer edits or rewrites a reply and clicks **Reply**, which triggers the
+[Reply Workflow](#reply-workflow) via the GitHub API using their browser-stored
+[GitHub token](#github-token) — passing the `appcode`, which the reply workflow maps back to the
+`infisical_slug` via apps.json. The dashboard link used in Slack is the combined dashboard root (from
+the `SITE_BASE_URL` secret); `?app=<appcode>` still works to open the dashboard focused on one app
+(so older per-app links keep working), and before `index.json` exists the dashboard falls back to that
+single-app mode.
 
 Because the dashboard fetches its data in the browser, the R2 bucket must allow cross-origin GET
 requests from the dashboard's origin (a **CORS policy**).
@@ -510,8 +583,8 @@ requests from the dashboard's origin (a **CORS policy**).
 ## Reply Workflow
 
 Workflow 2 — `.github/workflows/reply-review.yml`. Dispatched from the dashboard. It has **one entry
-point and three actions**, each routed to its own job (least-privilege: only `reply` gets store
-credentials; `feed`/`clear` are R2-only):
+point and five actions**, routed across three jobs (least-privilege: only `reply` gets store
+credentials; the corpus actions `feed`/`edit`/`clear`/`delete` are R2-only):
 
 - **`reply`** — publish a dashboard-approved reply. **Single** mode: `platform`, `review_id`,
   `reply_text`. **Batch** (`Send All`) mode: `replies` = a JSON array of
@@ -522,10 +595,14 @@ credentials; `feed`/`clear` are R2-only):
   blocks the rest).
 - **`feed`** — embed `{review, reply, rating}` example pairs and upsert them into the corpus
   immediately (seed/test data). R2 only, no store credentials.
+- **`edit`** — re-embed and upsert one existing corpus row **in place** (carries its `key`, keeps its
+  `created_at`); runs in the same job as `feed`. R2 only.
 - **`clear`** — drop the whole corpus table (reset to cold start). R2 only.
+- **`delete`** — remove one corpus row by `key`; runs in the same job as `clear`. R2 only.
 
-`feed` and `clear` share the **`corpus-consolidate`** concurrency group with the sync's consolidation
-job, so the LanceDB table never has two writers at once. The `reply` action uses a **per-review**
+The corpus actions (`feed`/`edit`/`clear`/`delete`) share the **`corpus-consolidate`** concurrency
+group with the sync's consolidation job, so the LanceDB table never has two writers at once. The
+`reply` action uses a **per-review**
 concurrency group (`reply-<appcode>-<review_id>`), so replies to different reviews — even of the same
 app — run in parallel and never cancel each other; only a double-click on the *same* review is
 de-duplicated. Concurrent state writes are reconciled on R2 (see
@@ -560,8 +637,8 @@ app's dashboard file; state stores ids, flags, and hashes — no review text.
   whose id is here is never shown again, even if later edited or re-appearing.
 - **`reviews`** — only the **active** reviews still worth tracking for replies. Old ones are pruned
   from here (their ids stay in `posted_ids`). Pruning windows: **7 days** for un-replied reviews
-  (`OPEN_POLL_WINDOW_DAYS`), **2 days** after a reply is sent (`REPLY_EDIT_WINDOW_DAYS`, the edit
-  window).
+  (`OPEN_POLL_WINDOW_DAYS`) and **7 days** after a reply is sent (`REPLY_EDIT_WINDOW_DAYS`) — the same
+  schedule, so an auto-reply stays visible for 7 days.
 
 **Concurrency (safe without a database).** A sync run and a reply run can both write the same app's
 object. Writes use **R2 conditional puts**: `If-None-Match: *` to create, `If-Match: <etag>` to update.
@@ -632,6 +709,7 @@ rules in `CLAUDE.md`, and read runs at `https://ci.lascade.com/?repo=store-revie
 
 | What | R2 path | Written by | Read by |
 |---|---|---|---|
+| Dashboard index (app rail) | `<DATA_PREFIX>/index.json` | `publish-index` (after sync) | dashboard (left rail) |
 | Dashboard data file | `<DATA_PREFIX>/<appcode>.json` | sync + reply | dashboard, reply workflow |
 | Review state | `<DATA_PREFIX>/state/<appcode>/<provider>.json` | state_manager (ETag CP) | sync + reply |
 | Corpus pending | `<CORPUS_PREFIX>/pending/<appcode>__<store>__<id>.json` | reply (human) | consolidation → deleted |
@@ -649,7 +727,8 @@ Full detail, including the LanceDB columns and the public read domain, is in **`
 | Google Play returns 0 reviews | Normal: the Play API only returns reviews that have text from the last 7 days, production track only. |
 | A new app never runs | Its object isn't in `apps.json`, or the JSON is malformed (the **Resolve app list** job logs the parsed apps). |
 | Reply run fails with "No app in apps.json has appcode …" | The dashboard's `appcode` has no matching object in `apps.json` on `main`. Add it or fix the appcode. |
-| Dashboard shows no reviews / a CORS error in the console | The R2 bucket needs a CORS policy allowing GET from the dashboard's origin, OR the sync hasn't run yet for this app, OR the `?app=` appcode is wrong. The console `[reviews]` logs pinpoint which. |
+| Dashboard rail shows "No apps found" | `index.json` doesn't exist on R2 yet — the `publish-index` job hasn't run (e.g. the workflow changes aren't pushed). Run `scripts/publish_index.py` once with R2 env, or open `?app=<appcode>` (single-app fallback), or run the dashboard against sample data (`VITE_DATA_BASE_URL=/sample-data`). |
+| Dashboard shows no reviews / a CORS error in the console | The R2 bucket needs a CORS policy allowing GET from the dashboard's origin, OR the sync hasn't run yet for this app, OR the `?app=` appcode is wrong. The console `[reviews]`/`[index]` logs pinpoint which. |
 | Review shown without a Suggested Reply | No qualifying precedent yet (RAG gate closed), `CODEX_AUTH_JSON_BASE_64` missing/stale, or the Codex call failed that run — the sync is unaffected. It won't get a suggestion later; write the reply manually. |
 | Reply button → "token rejected" | The token is expired, lacks Actions: Read and write on `store-reviews`, or is pending org approval. |
 | Reply button → 404 | `reply-review.yml` must be on `main`, and the token's repository access must include `store-reviews`. |
@@ -659,15 +738,16 @@ Full detail, including the LanceDB columns and the public read domain, is in **`
 
 ```
 .github/workflows/review-sync.yml    Workflow 1: cron fans out over apps.json, syncs each app, drafts replies (RAG+Codex), publishes to R2, consolidates the corpus
-.github/workflows/reply-review.yml   Workflow 2: dashboard-dispatched reply | feed | clear
+.github/workflows/reply-review.yml   Workflow 2: dashboard-dispatched reply | feed | edit | clear | delete
 .github/workflows/dashboard-deploy.yml  Deploys dashboard/ to Cloudflare Pages
 apps.json                            The app list — one object per app { appname, appcode, infisical_slug, type, autoreply }
 dashboard/                           Web dashboard (Vite + React; deployed to Cloudflare Pages)
 scripts/                             Python sync + reply logic
   main.py                              sync entry point (both providers, one process per app)
   post_reply.py                        reply entry point (send to store + capture human reply)
-  corpus_action.py                     feed / clear corpus entry point
+  corpus_action.py                     feed / edit / clear / delete corpus entry point
   consolidate_corpus.py                fold pending human replies into the LanceDB corpus
+  publish_index.py                     build index.json (dashboard app rail + unread badges)
   providers/                           appstore.py, playstore.py (fetch + reply)
   common/                              state_manager, rag, embeddings, corpus, ai_reply, publish, merge_state, prune_state, review_sync, slack_client, jwt_generator
 state/<appcode>/                     Legacy git state (no longer written; state now lives on R2)

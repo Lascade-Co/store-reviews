@@ -1,5 +1,9 @@
 {
-  "project_slug": "demo",
+  "app_details": {
+    "appname": "Demo App",
+    "appcode": "demo",
+    "infisical_slug": "demo"
+  },
   "generated_at": "2026-09-08T05:05:00+00:00",
   "reviews": [
     {

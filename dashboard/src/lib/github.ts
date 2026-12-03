@@ -185,7 +185,35 @@ export function dispatchFeed(app_code: string, records: FeedRecord[]): Promise<v
   )
 }
 
-/** Drop the whole RAG corpus table (action=clear). */
-export function dispatchClear(app_code: string): Promise<void> {
-  return dispatchWorkflow({ action: "clear", app_code }, "clear corpus")
+// One corpus row being edited in place — identity fields (key/app/type/store/
+// lang) are preserved; the review text, reply, and rating are what change. The
+// server upserts BY KEY, so the row is replaced (its text re-embedded).
+// created_at is carried through so an edit keeps the row's original date (the
+// server defaults it to now only when absent), rather than jumping it to today.
+export interface CorpusEdit {
+  key: string
+  review: string
+  reply: string
+  app: string
+  type: string
+  rating: number
+  store?: string
+  lang?: string
+  created_at?: string
+}
+
+/** Edit one corpus row in place (action=edit): re-embeds and upserts by key. */
+export function dispatchCorpusEdit(record: CorpusEdit): Promise<void> {
+  return dispatchWorkflow(
+    { action: "edit", app_code: record.app, payload: JSON.stringify([record]), key: record.key },
+    `edit corpus row ${record.key}`,
+  )
+}
+
+/** Delete one corpus row by key (action=delete). */
+export function dispatchCorpusDelete(app_code: string, key: string): Promise<void> {
+  return dispatchWorkflow(
+    { action: "delete", app_code, key },
+    `delete corpus row ${key}`,
+  )
 }

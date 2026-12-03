@@ -44,6 +44,128 @@ class ClearTests(unittest.TestCase):
         self.assertIsNone(corpus._table)
 
 
+class SearchTests(unittest.TestCase):
+    def setUp(self):
+        self._saved = corpus._table
+        self.addCleanup(lambda: setattr(corpus, "_table", self._saved))
+        self.captured: list[str] = []
+
+    def _patch_table(self, rows_by_where):
+        """Fake the fluent LanceDB chain; record each where-clause, return its rows."""
+        def where_side_effect(clause, prefilter=True):
+            self.captured.append(clause)
+            limited = Mock()
+            limited.to_list.return_value = rows_by_where.get(clause, [])
+            builder = Mock()
+            builder.limit.return_value = limited
+            return builder
+
+        metric = Mock()
+        metric.where.side_effect = where_side_effect
+        search = Mock()
+        search.metric.return_value = metric
+        table = Mock()
+        table.search.return_value = search
+        return patch("common.corpus._get_table", return_value=table)
+
+    def test_prefers_same_lang_and_adds_cosine_similarity(self):
+        where = "app = 'D1AS' AND type = 'flight' AND rating >= 4 AND lang = 'es'"
+        with self._patch_table({where: [{"key": "k1", "_distance": 0.05}]}):
+            rows = corpus.search([0.1], type="flight", rating_band="pos", app="D1AS", lang="es")
+        self.assertEqual(rows[0]["key"], "k1")
+        self.assertAlmostEqual(rows[0]["similarity"], 0.95)  # 1 - distance
+        self.assertEqual(self.captured[0], where)  # same-lang app tier tried first
+
+    def test_returns_empty_when_no_same_language_rows_so_caller_can_widen(self):
+        with self._patch_table({}):  # every tier empty
+            rows = corpus.search([0.1], type="flight", rating_band="pos", app="D1AS", lang="es")
+        self.assertEqual(rows, [])
+        self.assertEqual(
+            self.captured,
+            [
+                "app = 'D1AS' AND type = 'flight' AND rating >= 4 AND lang = 'es'",
+                "type = 'flight' AND rating >= 4 AND lang = 'es'",
+            ],
+        )
+
+    def test_no_lang_keeps_the_original_two_tier_app_preference(self):
+        with self._patch_table({}):
+            corpus.search([0.1], type="flight", rating_band="pos", app="D1AS")
+        self.assertEqual(
+            self.captured,
+            [
+                "app = 'D1AS' AND type = 'flight' AND rating >= 4",
+                "type = 'flight' AND rating >= 4",
+            ],
+        )
+
+
+class DeleteRowTests(unittest.TestCase):
+    def setUp(self):
+        self._saved = corpus._table
+        self.addCleanup(lambda: setattr(corpus, "_table", self._saved))
+
+    def test_delete_returns_false_when_table_absent(self):
+        with patch("common.corpus._get_table", return_value=None):
+            self.assertFalse(corpus.delete("k1"))
+
+    def test_delete_issues_a_single_escaped_keyed_delete(self):
+        table = Mock()
+        with patch("common.corpus._get_table", return_value=table):
+            self.assertTrue(corpus.delete("k'1"))
+        table.delete.assert_called_once_with("key = 'k''1'")  # quote escaped
+
+
+class SnapshotTests(unittest.TestCase):
+    def setUp(self):
+        self._saved = corpus._table
+        self.addCleanup(lambda: setattr(corpus, "_table", self._saved))
+
+    def test_export_rows_is_empty_when_table_absent(self):
+        with patch("common.corpus._get_table", return_value=None):
+            self.assertEqual(corpus.export_rows(), [])
+
+    def test_export_rows_selects_snapshot_columns_including_vector(self):
+        class _FakeArrow:
+            column_names = ["key", "vector", "review", "reply", "app", "type",
+                            "store", "rating", "lang", "created_at", "model", "_distance"]
+
+            def __init__(self):
+                self.selected = None
+
+            def select(self, columns):
+                self.selected = columns
+                return self
+
+            def to_pylist(self):
+                return [{"key": "k1", "review": "r", "reply": "p", "vector": [0.1, 0.2]}]
+
+        arrow = _FakeArrow()
+        table = Mock()
+        table.to_arrow.return_value = arrow
+        with patch("common.corpus._get_table", return_value=table):
+            rows = corpus.export_rows()
+        self.assertIn("vector", arrow.selected)  # the embedding IS exported now
+        self.assertNotIn("_distance", arrow.selected)  # but non-snapshot columns are not
+        self.assertEqual(rows[0]["vector"], [0.1, 0.2])
+
+    def test_publish_snapshot_writes_sorted_payload_to_the_data_prefix(self):
+        rows = [
+            {"key": "old", "created_at": "2026-01-01T00:00:00+00:00"},
+            {"key": "new", "created_at": "2026-09-01T00:00:00+00:00"},
+        ]
+        with patch("common.corpus.export_rows", return_value=rows), patch(
+            "common.publish._require_env", return_value="pfx"
+        ), patch("common.publish.put_json") as put_json:
+            count = corpus.publish_snapshot()
+        self.assertEqual(count, 2)
+        key, payload = put_json.call_args.args
+        self.assertEqual(key, "pfx/corpus.json")
+        self.assertEqual(payload["count"], 2)
+        self.assertEqual([r["key"] for r in payload["rows"]], ["new", "old"])  # newest first
+        self.assertIn("generated_at", payload)
+
+
 class PendingFileTests(unittest.TestCase):
     def setUp(self):
         self.env = patch.dict(os.environ, {"R2_BUCKET": "b"}, clear=False)

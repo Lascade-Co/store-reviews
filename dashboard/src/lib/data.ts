@@ -1,4 +1,4 @@
-import type { ReviewPayload } from "./types"
+import type { CorpusPayload, IndexPayload, ReviewPayload } from "./types"
 
 // Where the per-app data files live (R2 public base URL incl. the random
 // prefix). This is public information — it ships inside the JS bundle either
@@ -20,6 +20,79 @@ function decodePayload(blob: string): ReviewPayload {
     throw new Error("Data file has an unexpected shape")
   }
   return parsed as ReviewPayload
+}
+
+/**
+ * Fetch a cache-busted public JSON snapshot that may not exist yet. Shared by the
+ * index and corpus loaders — identical flow: CORS-aware fetch, then 404 or an
+ * HTML SPA-fallback both mean "not published yet" (→ null), then a shape check.
+ * `tag` labels the console lines; `validate` is a type guard; `describe` renders
+ * the loaded-count log line.
+ */
+async function fetchSnapshot<T extends { generated_at?: string }>(
+  file: string,
+  tag: string,
+  validate: (parsed: unknown) => parsed is T,
+  describe: (value: T) => string,
+  missingNote: string,
+): Promise<T | null> {
+  const url = `${DATA_BASE_URL}/${file}?t=${Date.now()}`
+  console.info(`[${tag}] request: GET ${url}`)
+  let res: Response
+  try {
+    res = await fetch(url)
+  } catch (err) {
+    console.error(`[${tag}] fetch was BLOCKED before reaching the server (likely CORS or offline).`, err)
+    throw new Error(`Could not reach the ${tag} data (likely CORS not configured — see browser console)`)
+  }
+  if (res.status === 404) {
+    console.warn(`[${tag}] 404 — no ${file} yet at ${url}. ${missingNote}`)
+    return null
+  }
+  if (!res.ok) {
+    throw new Error(`Could not load the ${tag} (HTTP ${res.status})`)
+  }
+  const body = await res.text()
+  if (body.trimStart().startsWith("<")) {
+    console.warn(`[${tag}] received HTML instead of JSON — treating as missing.`)
+    return null
+  }
+  const parsed: unknown = JSON.parse(body)
+  if (!validate(parsed)) {
+    throw new Error(`The ${tag} file has an unexpected shape`)
+  }
+  console.info(`[${tag}] loaded ${describe(parsed)}, generated_at=${parsed.generated_at}`)
+  return parsed
+}
+
+/**
+ * Fetch the dashboard-wide index (left rail + unread badges) in one request.
+ * Returns null when it does not exist yet (404) — e.g. before the publish-index
+ * job has ever run — so the caller can fall back to a single app from ?app=.
+ */
+export function fetchIndex(): Promise<IndexPayload | null> {
+  return fetchSnapshot(
+    "index.json",
+    "index",
+    (p): p is IndexPayload => !!p && Array.isArray((p as IndexPayload).apps),
+    (v) => `${v.apps.length} app(s)`,
+    "Falling back to single-app mode (?app=).",
+  )
+}
+
+/**
+ * Fetch the RAG corpus snapshot (every stored review→reply example) for the
+ * "View corpus" page. Returns null when it doesn't exist yet (404) — e.g. before
+ * the first consolidation/feed ever ran.
+ */
+export function fetchCorpus(): Promise<CorpusPayload | null> {
+  return fetchSnapshot(
+    "corpus.json",
+    "corpus",
+    (p): p is CorpusPayload => !!p && Array.isArray((p as CorpusPayload).rows),
+    (v) => `${v.rows.length} row(s)`,
+    "The corpus may be empty or never consolidated.",
+  )
 }
 
 /** Fetch an app's pending-reviews file. Cache-busted so updates show instantly. */

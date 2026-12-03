@@ -115,10 +115,22 @@ class RunFeedTests(unittest.TestCase):
         self.assertEqual(corpus_action.run_feed("", "flight", "[]"), 1)
 
 
+class RunDeleteTests(unittest.TestCase):
+    def test_delete_requires_a_key(self):
+        self.assertEqual(corpus_action.run_delete(""), 1)
+
+    def test_delete_calls_corpus_delete(self):
+        with patch("corpus_action.corpus.delete") as delete:
+            rc = corpus_action.run_delete("feed__flight__abc")
+        self.assertEqual(rc, 0)
+        delete.assert_called_once_with("feed__flight__abc")
+
+
 class MainDispatchTests(unittest.TestCase):
     def test_clear_calls_corpus_clear(self):
         with patch.dict(os.environ, {"CORPUS_ACTION": "clear"}, clear=True), \
-             patch("corpus_action.corpus.clear") as clear:
+             patch("corpus_action.corpus.clear") as clear, \
+             patch("corpus_action._refresh_snapshot"):
             rc = corpus_action.main()
         self.assertEqual(rc, 0)
         clear.assert_called_once_with()
@@ -126,10 +138,29 @@ class MainDispatchTests(unittest.TestCase):
     def test_feed_routes_to_run_feed(self):
         env = {"CORPUS_ACTION": "feed", "APP_CODE": "A", "APP_TYPE": "flight", "PAYLOAD": "[]"}
         with patch.dict(os.environ, env, clear=True), \
-             patch("corpus_action.run_feed", return_value=0) as run:
+             patch("corpus_action.run_feed", return_value=0) as run, \
+             patch("corpus_action._refresh_snapshot"):
             rc = corpus_action.main()
         self.assertEqual(rc, 0)
         run.assert_called_once_with("A", "flight", "[]")
+
+    def test_edit_routes_to_run_feed(self):
+        # edit is the same embed+upsert as feed; the payload carries the row key.
+        env = {"CORPUS_ACTION": "edit", "APP_CODE": "A", "APP_TYPE": "flight", "PAYLOAD": "[]"}
+        with patch.dict(os.environ, env, clear=True), \
+             patch("corpus_action.run_feed", return_value=0) as run, \
+             patch("corpus_action._refresh_snapshot"):
+            rc = corpus_action.main()
+        self.assertEqual(rc, 0)
+        run.assert_called_once_with("A", "flight", "[]")
+
+    def test_delete_routes_to_run_delete(self):
+        with patch.dict(os.environ, {"CORPUS_ACTION": "delete", "KEY": "k1"}, clear=True), \
+             patch("corpus_action.run_delete", return_value=0) as run, \
+             patch("corpus_action._refresh_snapshot"):
+            rc = corpus_action.main()
+        self.assertEqual(rc, 0)
+        run.assert_called_once_with("k1")
 
     def test_unknown_action_is_error(self):
         with patch.dict(os.environ, {"CORPUS_ACTION": "wipe"}, clear=True):
