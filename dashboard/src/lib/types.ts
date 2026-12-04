@@ -16,6 +16,12 @@ export interface Review {
   // True when the sync auto-sent the reply (simple positive review). Optional:
   // entries written before this feature won't carry it.
   auto_replied?: boolean
+  // Auto-send vetting outcome (present only when the app has autoreply on and the
+  // review cleared the RAG gate). vet_attempts = how many judge rounds it took;
+  // vet_reason explains a hold / a send failure.
+  vet_outcome?: "auto_sent" | "held" | "send_failed"
+  vet_attempts?: number
+  vet_reason?: string
 }
 
 export interface AppDetails {

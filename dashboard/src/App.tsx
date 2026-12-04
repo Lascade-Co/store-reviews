@@ -702,6 +702,23 @@ export default function App({
                             )}
                           </div>
 
+                          {review.vet_outcome === "held" && (
+                            <p className="rounded-md bg-amber-50 px-2.5 py-1.5 text-[11px] leading-snug text-amber-800">
+                              <span className="font-semibold">Auto-reply held.</span>{" "}
+                              {review.vet_reason ?? "the automated reviewer did not approve the reply"}
+                              {typeof review.vet_attempts === "number"
+                                ? ` (after ${review.vet_attempts} attempt${review.vet_attempts === 1 ? "" : "s"})`
+                                : ""}
+                              . Please review and send.
+                            </p>
+                          )}
+                          {review.vet_outcome === "send_failed" && (
+                            <p className="rounded-md bg-amber-50 px-2.5 py-1.5 text-[11px] leading-snug text-amber-800">
+                              <span className="font-semibold">Approved but not sent.</span>{" "}
+                              {review.vet_reason ?? "please send it manually"}.
+                            </p>
+                          )}
+
                           <Textarea
                             value={displayValue}
                             maxLength={limit}
@@ -728,9 +745,18 @@ export default function App({
                               {displayValue.length}/{limit} chars
                             </span>
                             {isAutoReplied ? (
-                              <Badge className="bg-sky-100 text-sky-700 hover:bg-sky-100">
-                                <Sparkles className="mr-1 size-3" /> Auto replied
-                              </Badge>
+                              <div className="flex items-center gap-2">
+                                {typeof review.vet_attempts === "number" && review.vet_attempts > 0 && (
+                                  <span className="text-[11px] text-slate-400">
+                                    {review.vet_attempts === 1
+                                      ? "passed review first try"
+                                      : `passed review on attempt ${review.vet_attempts}`}
+                                  </span>
+                                )}
+                                <Badge className="bg-sky-100 text-sky-700 hover:bg-sky-100">
+                                  <Sparkles className="mr-1 size-3" /> Auto replied
+                                </Badge>
+                              </div>
                             ) : isDispatched ? (
                               <Badge className="bg-emerald-100 text-emerald-700 hover:bg-emerald-100">
                                 <Check className="mr-1 size-3" /> Replied

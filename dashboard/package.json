@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "dev:sample": "VITE_DATA_BASE_URL=/sample-data vite",
     "build": "tsc -b && vite build",
     "lint": "oxlint",
     "preview": "vite preview"

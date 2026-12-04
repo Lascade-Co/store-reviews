@@ -3,10 +3,12 @@ import type { AppsPayload, CorpusPayload, IndexPayload, ReviewPayload } from "./
 // Where the per-app data files live (R2 public base URL incl. the random
 // prefix). This is public information — it ships inside the JS bundle either
 // way — so the production URL is hardcoded as the default; VITE_DATA_BASE_URL
-// can override it.
+// can still override it, and dev builds (npm run dev) use the bundled sample
+// data unless overridden.
 const PROD_DATA_BASE_URL = "https://store-reviews.lascadian.com/fa880a0ed915c24a2a73"
 // Dev default "/r2" is a Vite dev-server proxy to the real R2 domain (see
 // vite.config.ts) — local dev shows REAL data without any CORS involvement.
+// Use VITE_DATA_BASE_URL=/sample-data with ?app=demo for offline sample data.
 const DATA_BASE_URL: string =
   import.meta.env.VITE_DATA_BASE_URL ||
   (import.meta.env.DEV ? "/r2" : PROD_DATA_BASE_URL)
@@ -27,7 +29,7 @@ function decodePayload(blob: string): ReviewPayload {
  * `tag` labels the console lines; `validate` is a type guard; `describe` renders
  * the loaded-count log line.
  */
-async function fetchSnapshot<T extends { generated_at?: string }>(
+async function fetchSnapshot<T extends { generated_at?: string; updated_at?: string }>(
   file: string,
   tag: string,
   validate: (parsed: unknown) => parsed is T,
@@ -59,7 +61,9 @@ async function fetchSnapshot<T extends { generated_at?: string }>(
   if (!validate(parsed)) {
     throw new Error(`The ${tag} file has an unexpected shape`)
   }
-  console.info(`[${tag}] loaded ${describe(parsed)}, generated_at=${parsed.generated_at}`)
+  // Most snapshots stamp generated_at; the app registry stamps updated_at — log
+  // whichever is present so the line isn't "generated_at=undefined".
+  console.info(`[${tag}] loaded ${describe(parsed)}, as-of=${parsed.generated_at ?? parsed.updated_at ?? "unknown"}`)
   return parsed
 }
 

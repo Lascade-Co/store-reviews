@@ -1,0 +1,7 @@
+{
+  "generated_at": "2026-09-08T05:05:00+00:00",
+  "apps": [
+    { "appcode": "demo", "appname": "Demo App", "status": "active", "pending": 3, "updated_at": "2026-09-08T05:05:00+00:00" },
+    { "appcode": "demo2", "appname": "Second App", "status": "paused", "pending": 0, "updated_at": "2026-09-08T05:05:00+00:00" }
+  ]
+}
