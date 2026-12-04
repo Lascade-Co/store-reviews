@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react"
-import { Send, Sparkles, PencilLine, Check, RotateCcw, X, Database, Trash2 } from "lucide-react"
+import { Send, Sparkles, PencilLine, Check, RotateCcw, X, Database, Eye, Plus } from "lucide-react"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import {
@@ -12,11 +12,10 @@ import {
 } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
 import { Textarea } from "@/components/ui/textarea"
-import { Toaster, toast } from "@/components/ui/toast"
-import { fetchReviews } from "@/lib/data"
+import { toast } from "@/components/ui/toast"
+import { fetchIndex, fetchReviews } from "@/lib/data"
 import {
   AuthError,
-  dispatchClear,
   dispatchFeed,
   dispatchReply,
   dispatchReplyAll,
@@ -26,7 +25,7 @@ import {
   verifyToken,
   type FeedRecord,
 } from "@/lib/github"
-import type { Review, ReviewPayload } from "@/lib/types"
+import type { AppSummary, Review, ReviewPayload } from "@/lib/types"
 
 // Store reply length caps. Google Play rejects replies over ~350 chars (hard
 // API limit, backend truncates too). Apple has no documented API length limit;
@@ -45,6 +44,22 @@ function reviewKey(review: Review): string {
 
 function appCodeFromUrl(): string {
   return new URLSearchParams(window.location.search).get("app")?.trim() ?? ""
+}
+
+// Reflect the selected app in the URL (?app=<code>) without a navigation, so a
+// reload or a shared link reopens the same app. Back-compatible with the old
+// per-app Slack links.
+function syncUrl(appCode: string) {
+  const url = new URL(window.location.href)
+  if (appCode) url.searchParams.set("app", appCode)
+  else url.searchParams.delete("app")
+  window.history.replaceState(null, "", url)
+}
+
+// The left-rail badge counts reviews still needing a human (auto-replied ones
+// are informational), so it matches "what's waiting for me" in this app.
+function pendingOf(payload: ReviewPayload): number {
+  return payload.reviews.filter((review) => !review.auto_replied).length
 }
 
 function relativeTime(iso: string | null): string {
@@ -137,20 +152,35 @@ function PlatformLabel({ platform }: { platform: Review["platform"] }) {
   )
 }
 
-export default function App() {
-  const appCode = useMemo(appCodeFromUrl, [])
-  const [payload, setPayload] = useState<ReviewPayload | null>(null)
+export default function App({
+  onViewCorpus,
+  onManageApps,
+}: {
+  onViewCorpus: () => void
+  onManageApps: () => void
+}) {
+  const initialApp = useMemo(appCodeFromUrl, [])
+
+  // --- Dashboard-wide index (the left rail) ---
+  const [apps, setApps] = useState<AppSummary[]>([])
+  const [indexLoading, setIndexLoading] = useState(true)
+  const [indexError, setIndexError] = useState<string | null>(null)
+  const [selected, setSelected] = useState<string>(initialApp)
+
+  // --- Per-app review payloads, cached so re-clicking an app is instant ---
+  const [payloads, setPayloads] = useState<Record<string, ReviewPayload>>({})
   const [error, setError] = useState<string | null>(null)
   const [loading, setLoading] = useState(false)
 
-  // Per-review editable reply drafts, seeded from the AI suggestion.
+  // Per-review editable reply drafts, seeded from the AI suggestion. Keyed by
+  // reviewKey (platform+review_id, globally unique), so one map spans all apps.
   const [drafts, setDrafts] = useState<Record<string, string>>({})
   const [sendingKey, setSendingKey] = useState<string | null>(null)
   const [sendingAll, setSendingAll] = useState(false)
   const [dispatched, setDispatched] = useState<Set<string>>(new Set())
 
-  // Corpus admin (feed / clear) — seed example pairs into the RAG corpus or
-  // reset it. These dispatch the same workflow with action=feed / action=clear.
+  // Corpus admin (feed) — seed example pairs into the RAG corpus. Dispatches the
+  // workflow with action=feed. (Viewing the corpus is a separate read-only page.)
   const [feedDialogOpen, setFeedDialogOpen] = useState(false)
   const [feedMode, setFeedMode] = useState<"single" | "bulk">("single")
   const [feedReview, setFeedReview] = useState("")
@@ -159,75 +189,121 @@ export default function App() {
   const [feedBulk, setFeedBulk] = useState("")
   const [feedError, setFeedError] = useState<string | null>(null)
   const [feeding, setFeeding] = useState(false)
-  const [clearDialogOpen, setClearDialogOpen] = useState(false)
-  const [clearing, setClearing] = useState(false)
 
   const [tokenDialogOpen, setTokenDialogOpen] = useState(false)
   const [tokenDraft, setTokenDraft] = useState("")
   const [tokenError, setTokenError] = useState<string | null>(null)
   const [verifyingToken, setVerifyingToken] = useState(false)
   const [pendingKey, setPendingKey] = useState<string | null>(null)
-  // The "Access token needed" notification (null = hidden). message varies by
-  // whether it's the first request or a rejected token.
   const [tokenNotice, setTokenNotice] = useState<string | null>(null)
 
-  const load = useCallback(async (reconcile = false) => {
-    if (!appCode) {
-      console.warn("[app] no ?app=<appcode> query param — showing the landing screen")
-      return
-    }
-    console.info(`[app] loading reviews for app "${appCode}"${reconcile ? " (reconcile)" : ""}`)
-    setLoading(true)
-    setError(null)
-    try {
-      const data = await fetchReviews(appCode)
-      console.info(`[app] render: ${data.reviews.length} pending review(s) for ${data.app_details?.appcode ?? appCode}`)
-      setPayload(data)
-      if (reconcile) {
-        // The freshly-fetched list is the source of truth: any review still
-        // present was NOT actually replied (a queued/failed reply), so drop its
-        // optimistic "Replied" overlay and show the Reply button again.
-        const present = new Set(data.reviews.map(reviewKey))
-        setDispatched((prev) => new Set([...prev].filter((key) => !present.has(key))))
-      }
-      setDrafts((prev) => {
-        const next = { ...prev }
-        for (const review of data.reviews) {
-          const key = reviewKey(review)
-          if (!(key in next)) next[key] = review.suggested_reply ?? ""
-        }
-        return next
-      })
-    } catch (err) {
-      console.error("[app] load failed:", err)
-      setError(err instanceof Error ? err.message : String(err))
-      setPayload(null)
-    } finally {
-      setLoading(false)
-    }
-  }, [appCode])
+  const payload = selected ? payloads[selected] ?? null : null
 
+  // Refresh one app's rail badge from its freshly-loaded payload, so the count
+  // stays accurate after replies land (and add the app to the rail if it was
+  // opened directly via ?app= but isn't in the index).
+  const refreshBadge = useCallback((appCode: string, data: ReviewPayload) => {
+    setApps((prev) => {
+      const pending = pendingOf(data)
+      const name = data.app_details?.appname || appCode
+      const existing = prev.find((a) => a.appcode === appCode)
+      if (existing) {
+        return prev.map((a) => (a.appcode === appCode ? { ...a, pending, appname: name } : a))
+      }
+      return [...prev, { appcode: appCode, appname: name, pending }]
+    })
+  }, [])
+
+  const loadApp = useCallback(
+    async (appCode: string, reconcile = false) => {
+      if (!appCode) return
+      console.info(`[app] loading reviews for "${appCode}"${reconcile ? " (reconcile)" : ""}`)
+      // A reconcile is a silent BACKGROUND refresh that may target an app the user
+      // has since navigated away from; the shared loading/error state renders
+      // against the *currently selected* app, so only a foreground open owns it. A
+      // background failure just leaves the optimistic overlay until the next load.
+      if (!reconcile) {
+        setLoading(true)
+        setError(null)
+      }
+      try {
+        const data = await fetchReviews(appCode)
+        setPayloads((prev) => ({ ...prev, [appCode]: data }))
+        refreshBadge(appCode, data)
+        if (reconcile) {
+          // The freshly-fetched list is the source of truth: any review still
+          // present was NOT actually replied, so drop its optimistic "Replied"
+          // overlay and show the Reply button again.
+          const present = new Set(data.reviews.map(reviewKey))
+          setDispatched((prev) => new Set([...prev].filter((key) => !present.has(key))))
+        }
+        setDrafts((prev) => {
+          const next = { ...prev }
+          for (const review of data.reviews) {
+            const key = reviewKey(review)
+            if (!(key in next)) next[key] = review.suggested_reply ?? ""
+          }
+          return next
+        })
+      } catch (err) {
+        console.error("[app] load failed:", err)
+        if (!reconcile) setError(err instanceof Error ? err.message : String(err))
+      } finally {
+        if (!reconcile) setLoading(false)
+      }
+    },
+    [refreshBadge],
+  )
+
+  // Load the index once; pick the first app with pending reviews (or the first
+  // app) when none was carried in ?app=.
   useEffect(() => {
-    void load()
-  }, [load])
+    void (async () => {
+      setIndexLoading(true)
+      try {
+        const idx = await fetchIndex()
+        if (idx) {
+          const sorted = [...idx.apps].sort((a, b) => b.pending - a.pending)
+          // Merge, don't replace: a direct ?app= open can add its app to the rail
+          // (via refreshBadge) before the index resolves. Blindly setting the index
+          // would drop that app, so keep any entry the index doesn't list.
+          setApps((prev) => {
+            const indexed = new Set(sorted.map((a) => a.appcode))
+            const extras = prev.filter((a) => !indexed.has(a.appcode))
+            return [...sorted, ...extras]
+          })
+          setSelected((prev) => prev || sorted.find((a) => a.pending > 0)?.appcode || sorted[0]?.appcode || "")
+        }
+      } catch (err) {
+        console.error("[index] load failed:", err)
+        setIndexError(err instanceof Error ? err.message : String(err))
+      } finally {
+        setIndexLoading(false)
+      }
+    })()
+  }, [])
+
+  // Whenever the selected app changes: reflect it in the URL and lazy-load it.
+  useEffect(() => {
+    if (!selected) return
+    syncUrl(selected)
+    if (!payloads[selected]) void loadApp(selected)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selected])
 
   // After a reply/batch is dispatched, re-check the store's state once the
-  // workflow has had time to run (~90s). Replies that landed drop off the list;
-  // any that failed reappear (their optimistic "Replied" overlay is cleared) —
-  // so a partial or failed send self-corrects without a manual page refresh.
+  // workflow has had time to run (~90s). Replies that landed drop off; any that
+  // failed reappear — so a partial/failed send self-corrects without a refresh.
   const scheduleReconcile = useCallback(() => {
-    window.setTimeout(() => void load(true), 90_000)
-  }, [load])
+    const target = selected
+    window.setTimeout(() => void loadApp(target, true), 90_000)
+  }, [loadApp, selected])
 
   async function send(review: Review) {
     const key = reviewKey(review)
     const text = (drafts[key] ?? "").trim()
-    console.info(`[app] Reply clicked: ${key} (${text.length} chars, ${text === (review.suggested_reply ?? "").trim() ? "AI suggestion" : "custom text"})`)
     if (!text) return
     if (!getToken()) {
-      // First request: show the notification (not the dialog); the dialog
-      // opens only when the developer clicks "Enter Token".
-      console.info("[app] no saved token — showing token notice")
       setPendingKey(key)
       setTokenNotice("Set up an access token once to publish replies from this dashboard.")
       return
@@ -235,28 +311,21 @@ export default function App() {
     setSendingKey(key)
     try {
       await dispatchReply({
-        app_code: appCode,
+        app_code: selected,
         platform: review.platform,
         review_id: review.review_id,
         reply_text: text,
-        // Human-authored unless it exactly matches the untouched AI suggestion.
         is_human: text !== (review.suggested_reply ?? "").trim(),
       })
       setDispatched((prev) => new Set(prev).add(key))
-      toast.add({
-        title: "Reply sent",
-        description: "Publishing to the store (~1 minute).",
-      })
+      toast.add({ title: "Reply sent", description: "Publishing to the store (~1 minute)." })
       scheduleReconcile()
     } catch (err) {
       if (err instanceof AuthError) {
         setPendingKey(key)
         setTokenNotice("Access token was rejected — please enter a valid token to auto-publish replies.")
       } else {
-        toast.add({
-          title: "Reply failed",
-          description: err instanceof Error ? err.message : String(err),
-        })
+        toast.add({ title: "Reply failed", description: err instanceof Error ? err.message : String(err) })
       }
     } finally {
       setSendingKey(null)
@@ -271,16 +340,14 @@ export default function App() {
           text.length > 0 && !dispatched.has(reviewKey(review)) && !review.auto_replied,
       )
     if (items.length === 0) return
-    console.info(`[app] Send All clicked: ${items.length} repl${items.length === 1 ? "y" : "ies"}`)
     if (!getToken()) {
-      console.info("[app] no saved token — showing token notice (send all)")
       setTokenNotice("Set up an access token once to publish replies from this dashboard.")
       return
     }
     setSendingAll(true)
     try {
       await dispatchReplyAll(
-        appCode,
+        selected,
         items.map(({ review, text }) => ({
           platform: review.platform,
           review_id: review.review_id,
@@ -302,18 +369,13 @@ export default function App() {
       if (err instanceof AuthError) {
         setTokenNotice("Access token was rejected — please enter a valid token to publish replies.")
       } else {
-        toast.add({
-          title: "Send all failed",
-          description: err instanceof Error ? err.message : String(err),
-        })
+        toast.add({ title: "Send all failed", description: err instanceof Error ? err.message : String(err) })
       }
     } finally {
       setSendingAll(false)
     }
   }
 
-  // Build the feed records from the dialog, validating either the single fields
-  // or the bulk JSON. Returns null (and sets feedError) when invalid.
   function buildFeedRecords(): FeedRecord[] | null {
     if (feedMode === "single") {
       const review = feedReview.trim()
@@ -337,7 +399,7 @@ export default function App() {
       const review = typeof item?.review === "string" ? item.review.trim() : ""
       const reply = typeof item?.reply === "string" ? item.reply.trim() : ""
       if (!review || !reply) {
-        setFeedError("Each item needs a non-empty \"review\" and \"reply\".")
+        setFeedError('Each item needs a non-empty "review" and "reply".')
         return null
       }
       const rating = Number.isFinite(item?.rating) ? Number(item.rating) : 5
@@ -361,7 +423,7 @@ export default function App() {
     }
     setFeeding(true)
     try {
-      await dispatchFeed(appCode, records)
+      await dispatchFeed(selected, records)
       toast.add({
         title: `Feeding ${records.length} example${records.length === 1 ? "" : "s"}`,
         description: "Embedding into the corpus (~1 minute).",
@@ -382,48 +444,14 @@ export default function App() {
     }
   }
 
-  async function submitClear() {
-    if (!getToken()) {
-      setClearDialogOpen(false)
-      setTokenNotice("Set up an access token once to manage the corpus from this dashboard.")
-      return
-    }
-    setClearing(true)
-    try {
-      await dispatchClear(appCode)
-      toast.add({
-        title: "Clearing the corpus",
-        description: "Dropping the training table (~1 minute).",
-      })
-      setClearDialogOpen(false)
-    } catch (err) {
-      if (err instanceof AuthError) {
-        setClearDialogOpen(false)
-        setTokenNotice("Access token was rejected — please enter a valid token to clear the corpus.")
-      } else {
-        toast.add({
-          title: "Clear failed",
-          description: err instanceof Error ? err.message : String(err),
-        })
-      }
-    } finally {
-      setClearing(false)
-    }
-  }
-
-  if (!appCode) {
-    return (
-      <main className="mx-auto flex min-h-svh max-w-xl flex-col items-center justify-center gap-3 p-8 text-center">
-        <h1 className="text-2xl font-bold">Review Management</h1>
-        <p className="text-muted-foreground">
-          Open this page from the link in your app's Slack channel — it carries
-          your app's code, e.g. <code>?app=airlines70</code>.
-        </p>
-      </main>
-    )
-  }
 
   const reviews = payload?.reviews ?? []
+  // Replies dispatched this session for the SELECTED app that state hasn't
+  // confirmed yet (reconcile lags ~90s). The rail badge is subtracted by this so
+  // it drops the instant you reply, instead of staying stale until the refetch.
+  const optimisticallyReplied = reviews.filter(
+    (review) => !review.auto_replied && dispatched.has(reviewKey(review)),
+  ).length
   const sendableCount = reviews.filter(
     (review) =>
       (drafts[reviewKey(review)] ?? "").trim().length > 0 &&
@@ -431,238 +459,330 @@ export default function App() {
       !review.auto_replied,
   ).length
 
+  const appName = payload?.app_details?.appname ?? selected.replaceAll("_", " ")
+
   return (
-    <main className="min-h-svh bg-slate-50 antialiased">
-      <Toaster />
-      <div className="mx-auto w-full max-w-7xl px-4 py-6 md:px-8 space-y-6">
-        {/* Header */}
-        <header className="flex flex-wrap items-center justify-between gap-4">
-          <div>
-            <h1 className="text-2xl font-bold tracking-tight text-slate-900">Review Management</h1>
-            <p className="mt-1 text-sm text-slate-500">
-              Manage and respond to your Play Store and App Store reviews in one place.
-            </p>
-          </div>
-          <span className="text-xs font-medium text-slate-400">
-            Last updated: {relativeTime(payload?.generated_at ?? null)}
-          </span>
-        </header>
-
-        {/* App card */}
-        <section className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
-          <div className="flex flex-wrap items-start justify-between gap-3">
-            <div>
-              <p className="text-xs font-medium text-slate-500">App</p>
-              <div className="mt-1 flex flex-wrap items-center gap-3">
-                <h2 className="text-xl font-bold tracking-tight text-slate-900">
-                  {payload?.app_details?.appname ?? appCode.replaceAll("_", " ")}
-                </h2>
-                <span className="rounded bg-slate-100 px-2 py-0.5 font-mono text-xs font-semibold text-slate-600">
-                  {payload?.app_details?.appcode ?? appCode}
-                </span>
-                <Badge className="bg-emerald-100 text-emerald-700 hover:bg-emerald-100">
-                  Active
-                </Badge>
-              </div>
-            </div>
-            {/* Corpus (RAG training data) controls */}
-            <div className="flex items-center gap-2">
-              <Button
-                variant="outline"
-                size="sm"
-                className="inline-flex items-center gap-1.5 border-slate-200 text-xs font-semibold text-slate-700 hover:bg-slate-50"
-                onClick={() => {
-                  setFeedError(null)
-                  setFeedDialogOpen(true)
-                }}
-                title="Add review→reply examples to the RAG corpus"
-              >
-                <Database className="size-3.5" /> Feed examples
-              </Button>
-              <Button
-                variant="outline"
-                size="sm"
-                className="inline-flex items-center gap-1.5 border-red-200 text-xs font-semibold text-red-600 hover:bg-red-50"
-                onClick={() => setClearDialogOpen(true)}
-                title="Drop the whole RAG corpus table"
-              >
-                <Trash2 className="size-3.5" /> Clear corpus
-              </Button>
-            </div>
-          </div>
-        </section>
-
-        {/* Reviews */}
-        <section>
-          <div className="mb-4 flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <h3 className="text-base font-semibold text-slate-900">New Reviews</h3>
-              {reviews.length > 0 && (
-                <span className="inline-flex h-5 min-w-5 items-center justify-center rounded-full bg-red-500 px-1.5 text-xs font-bold text-white">
-                  {reviews.length}
-                </span>
-              )}
-            </div>
-            {sendableCount > 0 && (
-              <Button
-                size="sm"
-                className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-4 text-xs font-semibold text-white shadow-sm hover:bg-indigo-700 transition-all"
-                onClick={() => void sendAll()}
-                disabled={sendingAll}
-              >
-                {sendingAll ? "Sending…" : `Send All (${sendableCount})`}
-                <Send className="size-3" />
-              </Button>
-            )}
-          </div>
-
-          {error && (
-            <p className="rounded-md border border-destructive/50 bg-destructive/10 p-4 text-sm">
-              {error}
+    <div className="flex h-svh bg-slate-50 antialiased">
+      {/* ---------- Left rail: all apps (WhatsApp-web style) ---------- */}
+      <aside className="flex w-72 shrink-0 flex-col border-r border-slate-200 bg-white">
+        <div className="border-b border-slate-100 px-4 py-4">
+          <h1 className="text-lg font-bold tracking-tight text-slate-900">Review Management</h1>
+          <p className="mt-0.5 text-xs text-slate-500">All apps in one place</p>
+        </div>
+        <nav className="flex-1 overflow-y-auto p-2" aria-label="Apps">
+          {indexLoading && apps.length === 0 && (
+            <p className="p-4 text-sm text-slate-400">Loading apps…</p>
+          )}
+          {!indexLoading && apps.length === 0 && (
+            <p className="p-4 text-sm text-slate-400">
+              {indexError
+                ? "Couldn't load the app list."
+                : "No reviews published yet. The app list appears after the first sync runs — check back shortly."}
             </p>
           )}
-          {loading && !payload && (
-            <p className="p-6 text-center text-muted-foreground">Loading…</p>
-          )}
-          {payload && reviews.length === 0 && (
-            <p className="rounded-md border border-dashed p-8 text-center text-muted-foreground">
-              🎉 No reviews awaiting a reply.
-            </p>
-          )}
-
-          <div className="space-y-4">
-            {reviews.map((review) => {
-              const key = reviewKey(review)
-              const draft = drafts[key] ?? ""
-              const isCustom =
-                draft.trim() !== (review.suggested_reply ?? "").trim() ||
-                !review.suggested_reply
-              const isDispatched = dispatched.has(key)
-              const isAutoReplied = review.auto_replied === true
-              const limit = REPLY_LIMIT[review.platform]
-              // Auto-replied cards show the reply that was already sent, read-only.
-              const displayValue = isAutoReplied ? review.reply_text ?? "" : draft
-              const atLimit = draft.length >= limit
-              const canRestore =
-                !!review.suggested_reply && isCustom && !isDispatched && !isAutoReplied
+          <ul className="space-y-1">
+            {apps.map((app) => {
+              const isActive = app.appcode === selected
+              // Only the selected app has loaded reviews, so only its badge can be
+              // optimistically decremented; other apps keep their index count.
+              const badge = isActive
+                ? Math.max(app.pending - optimisticallyReplied, 0)
+                : app.pending
               return (
-                <article
-                  key={key}
-                  className="group rounded-2xl border border-slate-200 bg-white p-5 shadow-sm transition-all hover:border-slate-300 hover:shadow-md"
-                >
-                  <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-                  {/* Review content */}
-                  <div className="lg:col-span-6 space-y-3">
-                    <div className="flex items-start justify-between gap-4">
-                      <div className="space-y-1">
-                        <p className="text-sm font-bold text-slate-900 tracking-tight">{review.reviewer}</p>
-                        <div className="flex items-center gap-2 text-xs text-slate-500 font-medium">
-                          <PlatformLabel platform={review.platform} />
-                          <span>•</span>
-                          <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-slate-600">
-                            {review.territory_or_language}
-                          </span>
-                        </div>
-                      </div>
-                      <Stars rating={review.rating} />
-                    </div>
-
-                    <div className="space-y-1.5 pt-1">
-                    {review.title && (
-                      <h4 className="text-sm font-bold text-slate-900">{review.title}</h4>
-                    )}
-                    <p className="whitespace-pre-wrap text-xs leading-relaxed text-slate-600">
-                      {review.body}
-                    </p>
-                    </div>
-                    <div className="flex items-center gap-2 text-xs text-slate-400 pt-1">
-                      <span className="inline-flex items-center gap-1">
-                        🗓 Posted: {formatDate(review.reviewed_at)}
-                      </span>
-                    </div>
-                  </div>
-
-                  {/* AI reply panel */}
-                  <div className="lg:col-span-6 flex flex-col rounded-xl border border-violet-100 bg-gradient-to-b from-violet-50/40 to-slate-50/60 p-4 space-y-3">
-                    <div className="flex items-center justify-between">
-                      <p className="flex items-center gap-1.5 text-xs font-semibold text-violet-700">
-                        {isCustom ? (
-                          <>
-                            <PencilLine className="size-3.5" /> Custom Reply
-                          </>
-                        ) : (
-                          <>
-                            <Sparkles className="size-3.5" /> AI Suggested Reply
-                          </>
-                        )}
-                      </p>
-                      {canRestore && (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setDrafts((prev) => ({ ...prev, [key]: review.suggested_reply ?? "" }))
-                          }
-                          className="flex items-center gap-1 text-[11px] font-medium text-slate-500 hover:text-violet-600 transition-colors"
-                          title="Restore the original AI suggestion"
-                        >
-                          <RotateCcw className="size-3" /> Restore
-                        </button>
-                      )}
-                    </div>
-
-                    <Textarea
-                      value={displayValue}
-                      maxLength={limit}
-                      onChange={(event) =>
-                        setDrafts((prev) => ({ ...prev, [key]: event.target.value.slice(0, limit) }))
-                      }
-                      disabled={isDispatched || isAutoReplied}
-                      rows={4}
-                      placeholder="Write a reply…"
-                      className={`min-h-[100px] flex-1 resize-y rounded-lg bg-white text-xs leading-relaxed text-slate-800 shadow-sm focus:ring-1 ${
-                        atLimit
-                          ? "border-red-500 focus:border-red-500 focus:ring-red-500"
-                          : "border-slate-200 focus:border-violet-500 focus:ring-violet-500"
+                <li key={app.appcode}>
+                  <button
+                    type="button"
+                    onClick={() => setSelected(app.appcode)}
+                    aria-current={isActive ? "true" : undefined}
+                    className={`flex w-full items-center gap-3 rounded-lg px-3 py-2.5 text-left transition-colors ${
+                      isActive ? "bg-indigo-50 ring-1 ring-indigo-200" : "hover:bg-slate-50"
+                    }`}
+                  >
+                    <span
+                      className={`flex size-9 shrink-0 items-center justify-center rounded-full text-sm font-bold uppercase ${
+                        isActive ? "bg-indigo-600 text-white" : "bg-slate-200 text-slate-600"
                       }`}
-                    />
-
-                    <div className="flex items-center justify-between gap-2 pt-1">
-                      <span
-                        key={atLimit ? "at" : "under"}
-                        className={`text-[11px] font-semibold tabular-nums ${
-                          atLimit ? "animate-limit-shake text-red-500" : "text-slate-400"
-                        }`}
-                      >
-                        {displayValue.length}/{limit} chars
+                    >
+                      {app.appname.slice(0, 1)}
+                    </span>
+                    <span className="min-w-0 flex-1">
+                      <span className="block truncate text-sm font-semibold text-slate-900">{app.appname}</span>
+                      <span className="block truncate font-mono text-[10px] text-slate-400">{app.appcode}</span>
+                    </span>
+                    {badge > 0 && (
+                      <span className="inline-flex h-5 min-w-5 items-center justify-center rounded-full bg-red-500 px-1.5 text-xs font-bold text-white">
+                        {badge}
                       </span>
-                      {isAutoReplied ? (
-                        <Badge className="bg-sky-100 text-sky-700 hover:bg-sky-100">
-                          <Sparkles className="mr-1 size-3" /> Auto replied
-                        </Badge>
-                      ) : isDispatched ? (
-                        <Badge className="bg-emerald-100 text-emerald-700 hover:bg-emerald-100">
-                          <Check className="mr-1 size-3" /> Replied
-                        </Badge>
-                      ) : (
-                        <Button
-                          size="sm"
-                          className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-4 text-xs font-semibold text-white shadow-sm hover:bg-indigo-700 transition-all"
-                          onClick={() => void send(review)}
-                          disabled={sendingKey === key || !draft.trim()}
-                        >
-                          {sendingKey === key ? "Sending…" : "Reply"}
-                          <Send className="size-3" />
-                        </Button>
-                      )}
-                    </div>
-                  </div>
-                  </div>
-                </article>
+                    )}
+                  </button>
+                </li>
               )
             })}
+          </ul>
+        </nav>
+        {/* Add / manage the connected apps (opens the registry manager). */}
+        <div className="border-t border-slate-100 p-3">
+          <button
+            type="button"
+            onClick={onManageApps}
+            className="flex w-full items-center justify-center gap-2 rounded-lg border border-dashed border-slate-300 px-3 py-2.5 text-sm font-semibold text-slate-600 transition-colors hover:border-indigo-300 hover:bg-indigo-50 hover:text-indigo-600"
+          >
+            <Plus className="size-4" /> Add app
+          </button>
+        </div>
+      </aside>
+
+      {/* ---------- Right pane: selected app's reviews ---------- */}
+      <main className="flex-1 overflow-y-auto">
+        {!selected ? (
+          <div className="mx-auto flex min-h-full max-w-xl flex-col items-center justify-center gap-3 p-8 text-center">
+            <h2 className="text-xl font-bold text-slate-900">Pick an app</h2>
+            <p className="text-sm text-slate-500">
+              Choose an app on the left to see its Play Store and App Store reviews.
+            </p>
           </div>
-        </section>
-      </div>
+        ) : (
+          <div className="mx-auto w-full max-w-5xl px-4 py-6 md:px-8 space-y-6">
+            {/* Header */}
+            <header className="flex flex-wrap items-center justify-between gap-4">
+              <div>
+                <h2 className="text-2xl font-bold tracking-tight text-slate-900">{appName}</h2>
+                <p className="mt-1 text-sm text-slate-500">
+                  Manage and respond to your Play Store and App Store reviews.
+                </p>
+              </div>
+              <span className="text-xs font-medium text-slate-400">
+                Last updated: {relativeTime(payload?.generated_at ?? null)}
+              </span>
+            </header>
+
+            {/* App card */}
+            <section className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div>
+                  <p className="text-xs font-medium text-slate-500">App</p>
+                  <div className="mt-1 flex flex-wrap items-center gap-3">
+                    <h3 className="text-xl font-bold tracking-tight text-slate-900">{appName}</h3>
+                    <span className="rounded bg-slate-100 px-2 py-0.5 font-mono text-xs font-semibold text-slate-600">
+                      {payload?.app_details?.appcode ?? selected}
+                    </span>
+                    <Badge className="bg-emerald-100 text-emerald-700 hover:bg-emerald-100">Active</Badge>
+                  </div>
+                </div>
+                {/* Corpus (RAG training data) controls */}
+                <div className="flex items-center gap-2">
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    className="inline-flex items-center gap-1.5 border-slate-200 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                    onClick={() => {
+                      setFeedError(null)
+                      setFeedDialogOpen(true)
+                    }}
+                    title="Add review→reply examples to the RAG corpus"
+                  >
+                    <Database className="size-3.5" /> Feed examples
+                  </Button>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    className="inline-flex items-center gap-1.5 border-slate-200 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                    onClick={onViewCorpus}
+                    title="View the RAG corpus (all stored review→reply examples)"
+                  >
+                    <Eye className="size-3.5" /> View corpus
+                  </Button>
+                </div>
+              </div>
+            </section>
+
+            {/* Reviews */}
+            <section>
+              <div className="mb-4 flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <h3 className="text-base font-semibold text-slate-900">New Reviews</h3>
+                  {reviews.length > 0 && (
+                    <span className="inline-flex h-5 min-w-5 items-center justify-center rounded-full bg-red-500 px-1.5 text-xs font-bold text-white">
+                      {reviews.length}
+                    </span>
+                  )}
+                </div>
+                {sendableCount > 0 && (
+                  <Button
+                    size="sm"
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-4 text-xs font-semibold text-white shadow-sm hover:bg-indigo-700 transition-all"
+                    onClick={() => void sendAll()}
+                    disabled={sendingAll}
+                  >
+                    {sendingAll ? "Sending…" : `Send All (${sendableCount})`}
+                    <Send className="size-3" />
+                  </Button>
+                )}
+              </div>
+
+              {error && (
+                <p className="rounded-md border border-destructive/50 bg-destructive/10 p-4 text-sm">{error}</p>
+              )}
+              {loading && !payload && <p className="p-6 text-center text-muted-foreground">Loading…</p>}
+              {payload && reviews.length === 0 && (
+                <p className="rounded-md border border-dashed p-8 text-center text-muted-foreground">
+                  🎉 No reviews awaiting a reply.
+                </p>
+              )}
+
+              <div className="space-y-4">
+                {reviews.map((review) => {
+                  const key = reviewKey(review)
+                  const draft = drafts[key] ?? ""
+                  const isCustom =
+                    draft.trim() !== (review.suggested_reply ?? "").trim() || !review.suggested_reply
+                  const isDispatched = dispatched.has(key)
+                  const isAutoReplied = review.auto_replied === true
+                  const limit = REPLY_LIMIT[review.platform]
+                  const displayValue = isAutoReplied ? review.reply_text ?? "" : draft
+                  const atLimit = draft.length >= limit
+                  const canRestore =
+                    !!review.suggested_reply && isCustom && !isDispatched && !isAutoReplied
+                  return (
+                    <article
+                      key={key}
+                      className="group rounded-2xl border border-slate-200 bg-white p-5 shadow-sm transition-all hover:border-slate-300 hover:shadow-md"
+                    >
+                      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+                        {/* Review content */}
+                        <div className="lg:col-span-6 space-y-3">
+                          <div className="flex items-start justify-between gap-4">
+                            <div className="space-y-1">
+                              <p className="text-sm font-bold text-slate-900 tracking-tight">{review.reviewer}</p>
+                              <div className="flex items-center gap-2 text-xs text-slate-500 font-medium">
+                                <PlatformLabel platform={review.platform} />
+                                <span>•</span>
+                                <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-slate-600">
+                                  {review.territory_or_language}
+                                </span>
+                              </div>
+                            </div>
+                            <Stars rating={review.rating} />
+                          </div>
+
+                          <div className="space-y-1.5 pt-1">
+                            {review.title && <h4 className="text-sm font-bold text-slate-900">{review.title}</h4>}
+                            <p className="whitespace-pre-wrap text-xs leading-relaxed text-slate-600">
+                              {review.body}
+                            </p>
+                          </div>
+                          <div className="flex items-center gap-2 text-xs text-slate-400 pt-1">
+                            <span className="inline-flex items-center gap-1">🗓 Posted: {formatDate(review.reviewed_at)}</span>
+                          </div>
+                        </div>
+
+                        {/* AI reply panel */}
+                        <div className="lg:col-span-6 flex flex-col rounded-xl border border-violet-100 bg-gradient-to-b from-violet-50/40 to-slate-50/60 p-4 space-y-3">
+                          <div className="flex items-center justify-between">
+                            <p className="flex items-center gap-1.5 text-xs font-semibold text-violet-700">
+                              {isCustom ? (
+                                <>
+                                  <PencilLine className="size-3.5" /> Custom Reply
+                                </>
+                              ) : (
+                                <>
+                                  <Sparkles className="size-3.5" /> AI Suggested Reply
+                                </>
+                              )}
+                            </p>
+                            {canRestore && (
+                              <button
+                                type="button"
+                                onClick={() => setDrafts((prev) => ({ ...prev, [key]: review.suggested_reply ?? "" }))}
+                                className="flex items-center gap-1 text-[11px] font-medium text-slate-500 hover:text-violet-600 transition-colors"
+                                title="Restore the original AI suggestion"
+                              >
+                                <RotateCcw className="size-3" /> Restore
+                              </button>
+                            )}
+                          </div>
+
+                          {review.vet_outcome === "held" && (
+                            <p className="rounded-md bg-amber-50 px-2.5 py-1.5 text-[11px] leading-snug text-amber-800">
+                              <span className="font-semibold">Auto-reply held.</span>{" "}
+                              {review.vet_reason ?? "the automated reviewer did not approve the reply"}
+                              {typeof review.vet_attempts === "number"
+                                ? ` (after ${review.vet_attempts} attempt${review.vet_attempts === 1 ? "" : "s"})`
+                                : ""}
+                              . Please review and send.
+                            </p>
+                          )}
+                          {review.vet_outcome === "send_failed" && (
+                            <p className="rounded-md bg-amber-50 px-2.5 py-1.5 text-[11px] leading-snug text-amber-800">
+                              <span className="font-semibold">Approved but not sent.</span>{" "}
+                              {review.vet_reason ?? "please send it manually"}.
+                            </p>
+                          )}
+
+                          <Textarea
+                            value={displayValue}
+                            maxLength={limit}
+                            onChange={(event) =>
+                              setDrafts((prev) => ({ ...prev, [key]: event.target.value.slice(0, limit) }))
+                            }
+                            disabled={isDispatched || isAutoReplied}
+                            rows={4}
+                            placeholder="Write a reply…"
+                            className={`min-h-[100px] flex-1 resize-y rounded-lg bg-white text-xs leading-relaxed text-slate-800 shadow-sm focus:ring-1 ${
+                              atLimit
+                                ? "border-red-500 focus:border-red-500 focus:ring-red-500"
+                                : "border-slate-200 focus:border-violet-500 focus:ring-violet-500"
+                            }`}
+                          />
+
+                          <div className="flex items-center justify-between gap-2 pt-1">
+                            <span
+                              key={atLimit ? "at" : "under"}
+                              className={`text-[11px] font-semibold tabular-nums ${
+                                atLimit ? "animate-limit-shake text-red-500" : "text-slate-400"
+                              }`}
+                            >
+                              {displayValue.length}/{limit} chars
+                            </span>
+                            {isAutoReplied ? (
+                              <div className="flex items-center gap-2">
+                                {typeof review.vet_attempts === "number" && review.vet_attempts > 0 && (
+                                  <span className="text-[11px] text-slate-400">
+                                    {review.vet_attempts === 1
+                                      ? "passed review first try"
+                                      : `passed review on attempt ${review.vet_attempts}`}
+                                  </span>
+                                )}
+                                <Badge className="bg-sky-100 text-sky-700 hover:bg-sky-100">
+                                  <Sparkles className="mr-1 size-3" /> Auto replied
+                                </Badge>
+                              </div>
+                            ) : isDispatched ? (
+                              <Badge className="bg-emerald-100 text-emerald-700 hover:bg-emerald-100">
+                                <Check className="mr-1 size-3" /> Replied
+                              </Badge>
+                            ) : (
+                              <Button
+                                size="sm"
+                                className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-4 text-xs font-semibold text-white shadow-sm hover:bg-indigo-700 transition-all"
+                                onClick={() => void send(review)}
+                                disabled={sendingKey === key || !draft.trim()}
+                              >
+                                {sendingKey === key ? "Sending…" : "Reply"}
+                                <Send className="size-3" />
+                              </Button>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                    </article>
+                  )
+                })}
+              </div>
+            </section>
+          </div>
+        )}
+      </main>
 
       {/* Access-token notification (action card, bottom-right) */}
       {tokenNotice && (
@@ -712,25 +832,16 @@ export default function App() {
           <DialogHeader>
             <DialogTitle>Feed examples into the corpus</DialogTitle>
             <DialogDescription>
-              Add past review→reply pairs for the AI to learn our voice from. Each
-              is tagged with this app ({payload?.app_details?.appcode ?? appCode})
-              and its type automatically.
+              Add past review→reply pairs for the AI to learn our voice from. Each is tagged with this app (
+              {payload?.app_details?.appcode ?? selected}) and its type automatically.
             </DialogDescription>
           </DialogHeader>
 
           <div className="flex gap-2">
-            <Button
-              variant={feedMode === "single" ? "default" : "outline"}
-              size="sm"
-              onClick={() => setFeedMode("single")}
-            >
+            <Button variant={feedMode === "single" ? "default" : "outline"} size="sm" onClick={() => setFeedMode("single")}>
               Single
             </Button>
-            <Button
-              variant={feedMode === "bulk" ? "default" : "outline"}
-              size="sm"
-              onClick={() => setFeedMode("bulk")}
-            >
+            <Button variant={feedMode === "bulk" ? "default" : "outline"} size="sm" onClick={() => setFeedMode("bulk")}>
               Bulk JSON
             </Button>
           </div>
@@ -775,9 +886,7 @@ export default function App() {
             </div>
           ) : (
             <div className="space-y-1">
-              <label className="text-xs font-semibold text-slate-600">
-                JSON array of {"{ review, reply, rating }"}
-              </label>
+              <label className="text-xs font-semibold text-slate-600">JSON array of {"{ review, reply, rating }"}</label>
               <Textarea
                 value={feedBulk}
                 onChange={(event) => setFeedBulk(event.target.value)}
@@ -794,38 +903,8 @@ export default function App() {
             <Button variant="outline" onClick={() => setFeedDialogOpen(false)}>
               Cancel
             </Button>
-            <Button
-              className="bg-indigo-600 text-white hover:bg-indigo-700"
-              disabled={feeding}
-              onClick={() => void submitFeed()}
-            >
+            <Button className="bg-indigo-600 text-white hover:bg-indigo-700" disabled={feeding} onClick={() => void submitFeed()}>
               {feeding ? "Feeding…" : "Feed"}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
-
-      {/* Clear corpus confirmation */}
-      <Dialog open={clearDialogOpen} onOpenChange={setClearDialogOpen}>
-        <DialogContent className="sm:max-w-md border-slate-200 bg-white text-slate-900 shadow-xl">
-          <DialogHeader>
-            <DialogTitle>Clear the corpus?</DialogTitle>
-            <DialogDescription>
-              This drops the <strong>entire</strong> RAG corpus table — every
-              stored example, for all apps. Suggestions stop until it is fed
-              again. This cannot be undone.
-            </DialogDescription>
-          </DialogHeader>
-          <DialogFooter>
-            <Button variant="outline" onClick={() => setClearDialogOpen(false)}>
-              Cancel
-            </Button>
-            <Button
-              className="bg-red-600 text-white hover:bg-red-700"
-              disabled={clearing}
-              onClick={() => void submitClear()}
-            >
-              {clearing ? "Clearing…" : "Clear corpus"}
             </Button>
           </DialogFooter>
         </DialogContent>
@@ -837,10 +916,8 @@ export default function App() {
           <DialogHeader>
             <DialogTitle>GitHub access token needed</DialogTitle>
             <DialogDescription>
-              Create a fine-grained personal access token with access to ONLY
-              the {REPO_NAME} repository and the single permission "Actions:
-              Read and write", then paste it here. It is stored only in this
-              browser.
+              Create a fine-grained personal access token with access to ONLY the {REPO_NAME} repository and the single
+              permission "Actions: Read and write", then paste it here. It is stored only in this browser.
             </DialogDescription>
           </DialogHeader>
           <Input
@@ -869,14 +946,12 @@ export default function App() {
               disabled={!tokenDraft.trim() || verifyingToken}
               onClick={() => {
                 void (async () => {
-                  // 1) local format check (instant, no request)
                   if (!isValidToken(tokenDraft)) {
                     setTokenError(
-                      "That doesn't look like a fine-grained token. It should start with \"github_pat_\" and be 93 characters long.",
+                      'That doesn\'t look like a fine-grained token. It should start with "github_pat_" and be 93 characters long.',
                     )
                     return
                   }
-                  // 2) online check — real token, not expired, can see the repo
                   setTokenError(null)
                   setVerifyingToken(true)
                   const check = await verifyToken(tokenDraft)
@@ -885,7 +960,6 @@ export default function App() {
                     setTokenError(check.message)
                     return
                   }
-                  // valid — only now persist it
                   saveToken(tokenDraft)
                   setTokenDraft("")
                   setTokenDialogOpen(false)
@@ -893,9 +967,7 @@ export default function App() {
                   setPendingKey(null)
                   toast.add({
                     title: "Token verified & saved",
-                    description: retry
-                      ? "Click Reply again to send."
-                      : "You can now send replies.",
+                    description: retry ? "Click Reply again to send." : "You can now send replies.",
                   })
                 })()
               }}
@@ -905,6 +977,6 @@ export default function App() {
           </DialogFooter>
         </DialogContent>
       </Dialog>
-    </main>
+    </div>
   )
 }

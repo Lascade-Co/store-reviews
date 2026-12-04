@@ -2,7 +2,7 @@ import json
 import os
 import subprocess
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from common import ai_reply
 from common.ai_reply import MAX_SUGGESTED_REPLY_LENGTH, generate_suggested_replies
@@ -142,6 +142,192 @@ class GenerateSuggestedRepliesTests(unittest.TestCase):
         self.assertNotIn("r2", result)  # blank reply dropped
         self.assertNotIn("r3", result)  # non-string dropped
         self.assertNotIn("r4", result)  # dict without reply dropped
+
+
+class RegenerationFeedbackTests(unittest.TestCase):
+    def test_feedback_adds_previous_reply_and_problems_to_the_prompt(self):
+        captured = {}
+
+        def fake_run(cmd, **kwargs):
+            captured["input"] = kwargs["input"]
+            with open(os.path.join(kwargs["cwd"], "suggested_replies.json"), "w", encoding="utf-8") as fh:
+                json.dump({"r1": "Better reply."}, fh)
+            return None
+
+        items = [{"id": "r1", "platform": "Google Play", "rating": 5, "title": "", "body": "great",
+                  "examples": [], "reply": "Old reply."}]
+        with patch.object(ai_reply, "_codex_available", return_value=True), \
+             patch("common.ai_reply.subprocess.run", side_effect=fake_run):
+            result = generate_suggested_replies(items, feedback={"r1": "too generic"})
+        self.assertEqual(result, {"r1": "Better reply."})
+        self.assertIn("too generic", captured["input"])  # critique fed back
+        self.assertIn("Old reply.", captured["input"])  # previous reply fed back
+
+
+class JudgeRepliesTests(unittest.TestCase):
+    ITEMS = [
+        {"id": "r1", "platform": "Google Play", "rating": 5, "title": "", "body": "great", "reply": "Thanks!"},
+        {"id": "r2", "platform": "Apple App Store", "rating": 1, "title": "", "body": "charged twice",
+         "reply": "We will refund you $20 next week."},
+    ]
+
+    def test_empty_items_returns_empty(self):
+        self.assertEqual(ai_reply.judge_replies([]), {})
+
+    def test_parses_and_normalizes_verdicts(self):
+        data = {
+            "r1": {"verdict": "pass", "violations": []},
+            "r2": {"verdict": "FAIL", "violations": ["promises a refund", "invents an amount"]},
+            "r3": "not a dict",  # ignored
+        }
+        with patch.object(ai_reply, "_run_codex_json", return_value=data):
+            verdicts = ai_reply.judge_replies(self.ITEMS)
+        self.assertTrue(verdicts["r1"]["ok"])
+        self.assertFalse(verdicts["r2"]["ok"])
+        self.assertEqual(verdicts["r2"]["violations"], ["promises a refund", "invents an amount"])
+        self.assertNotIn("r3", verdicts)
+
+    def test_codex_failure_returns_empty_so_nothing_is_approved(self):
+        with patch.object(ai_reply, "_run_codex_json", return_value=None):
+            self.assertEqual(ai_reply.judge_replies(self.ITEMS), {})
+
+    def test_judge_reads_its_own_output_file_and_passes_the_reply(self):
+        def fake_run(cmd, **kwargs):
+            self.assertIn('"reply"', kwargs["input"])  # the candidate reply is handed to Codex
+            with open(os.path.join(kwargs["cwd"], "reply_review.json"), "w", encoding="utf-8") as fh:
+                json.dump({"r1": {"verdict": "PASS", "violations": []}}, fh)
+            return None
+
+        with patch.object(ai_reply, "_codex_available", return_value=True), \
+             patch("common.ai_reply.subprocess.run", side_effect=fake_run):
+            verdicts = ai_reply.judge_replies(self.ITEMS)
+        self.assertTrue(verdicts["r1"]["ok"])
+
+
+class ReplyPayloadTests(unittest.TestCase):
+    REVIEW = {"id": "r1", "platform": "X", "rating": 5, "title": "", "body": "b",
+              "examples": [], "reply": "old reply"}
+
+    def test_no_feedback_omits_revision_fields(self):
+        item = ai_reply._reply_payload(self.REVIEW, None)
+        self.assertNotIn("previous_reply", item)
+        self.assertNotIn("problems", item)
+
+    def test_feedback_adds_previous_reply_and_problems(self):
+        item = ai_reply._reply_payload(self.REVIEW, {"r1": "too generic"})
+        self.assertEqual(item["previous_reply"], "old reply")
+        self.assertEqual(item["problems"], "too generic")
+
+
+class SafeToAutosendTests(unittest.TestCase):
+    def test_flags_money_promises_and_dates(self):
+        for unsafe in [
+            "We will refund you.",
+            "You'll get $20 back.",
+            "A fix is coming next week.",
+            "We guarantee a resolution.",
+            "We will add this feature.",
+        ]:
+            self.assertFalse(ai_reply.reply_is_safe_to_autosend(unsafe), unsafe)
+
+    def test_allows_a_normal_reply(self):
+        self.assertTrue(
+            ai_reply.reply_is_safe_to_autosend(
+                "Thanks for the feedback! Please contact the provider from your booking email."
+            )
+        )
+
+
+class VetForAutosendTests(unittest.TestCase):
+    def _items(self, reply):
+        return [{"id": "r1", "platform": "Google Play", "rating": 5, "title": "",
+                 "body": "great", "examples": [], "reply": reply}]
+
+    def test_pass_first_try_is_approved_without_regenerating(self):
+        with patch.object(ai_reply, "judge_replies", return_value={"r1": {"ok": True, "violations": []}}) as judge, \
+             patch.object(ai_reply, "generate_suggested_replies") as regen:
+            approved = ai_reply.vet_for_autosend(self._items("Thanks!"))
+        self.assertEqual(approved, {"r1": "Thanks!"})
+        judge.assert_called_once()
+        regen.assert_not_called()
+
+    def test_fail_then_regenerate_with_critique_then_pass(self):
+        judge = Mock(side_effect=[
+            {"r1": {"ok": False, "violations": ["too generic"]}},
+            {"r1": {"ok": True, "violations": []}},
+        ])
+        with patch.object(ai_reply, "judge_replies", judge), \
+             patch.object(ai_reply, "generate_suggested_replies",
+                          return_value={"r1": "Specific, better reply."}) as regen:
+            approved = ai_reply.vet_for_autosend(self._items("Generic."), max_attempts=3)
+        self.assertEqual(approved, {"r1": "Specific, better reply."})
+        self.assertEqual(judge.call_count, 2)
+        regen.assert_called_once()
+        self.assertIn("r1", regen.call_args.kwargs["feedback"])  # critique was fed back
+
+    def test_still_failing_after_cap_is_held(self):
+        with patch.object(ai_reply, "judge_replies", return_value={"r1": {"ok": False, "violations": ["bad"]}}), \
+             patch.object(ai_reply, "generate_suggested_replies", return_value={"r1": "still bad"}):
+            self.assertEqual(ai_reply.vet_for_autosend(self._items("bad"), max_attempts=2), {})
+
+    def test_judge_outage_approves_nothing(self):
+        with patch.object(ai_reply, "judge_replies", return_value={}), \
+             patch.object(ai_reply, "generate_suggested_replies") as regen:
+            self.assertEqual(ai_reply.vet_for_autosend(self._items("Thanks!")), {})
+            regen.assert_not_called()
+
+    def test_judge_pass_but_unsafe_keyword_is_held(self):
+        with patch.object(ai_reply, "judge_replies", return_value={"r1": {"ok": True, "violations": []}}), \
+             patch.object(ai_reply, "generate_suggested_replies") as regen:
+            self.assertEqual(ai_reply.vet_for_autosend(self._items("We will refund you.")), {})
+            regen.assert_not_called()
+
+
+class ModelSelectionTests(unittest.TestCase):
+    """The -m model and -c model_reasoning_effort flags are built from env/defaults."""
+
+    def _capture_cmd(self, call, output_file, payload):
+        captured = {}
+
+        def fake_run(cmd, **kwargs):
+            captured["cmd"] = cmd
+            with open(os.path.join(kwargs["cwd"], output_file), "w", encoding="utf-8") as fh:
+                json.dump(payload, fh)
+            return None
+
+        with patch.object(ai_reply, "_codex_available", return_value=True), \
+             patch("common.ai_reply.subprocess.run", side_effect=fake_run):
+            call()
+        return captured["cmd"]
+
+    def test_generation_passes_model_and_effort_from_env(self):
+        with patch.dict(os.environ, {"CODEX_MODEL": "gpt-6.2-sol", "CODEX_REASONING_EFFORT": "medium"}):
+            cmd = self._capture_cmd(
+                lambda: generate_suggested_replies(REVIEWS), "suggested_replies.json", {"r1": "ok"}
+            )
+        self.assertEqual(cmd[cmd.index("-m") + 1], "gpt-6.2-sol")
+        self.assertTrue(any('model_reasoning_effort="medium"' in a for a in cmd))
+        self.assertEqual(cmd[-1], "-")  # prompt-from-stdin marker stays last
+
+    def test_judge_uses_its_own_model_and_effort_from_env(self):
+        item = [{"id": "r1", "platform": "X", "rating": 5, "title": "", "body": "b", "reply": "hi"}]
+        with patch.dict(os.environ, {"CODEX_JUDGE_MODEL": "gpt-6.2-astra", "CODEX_JUDGE_EFFORT": "high"}):
+            cmd = self._capture_cmd(
+                lambda: ai_reply.judge_replies(item), "reply_review.json",
+                {"r1": {"verdict": "PASS", "violations": []}},
+            )
+        self.assertEqual(cmd[cmd.index("-m") + 1], "gpt-6.2-astra")
+        self.assertTrue(any('model_reasoning_effort="high"' in a for a in cmd))
+
+    def test_defaults_apply_when_env_unset(self):
+        with patch.dict(os.environ):  # snapshot + auto-restore
+            os.environ.pop("CODEX_MODEL", None)
+            os.environ.pop("CODEX_REASONING_EFFORT", None)
+            cmd = self._capture_cmd(
+                lambda: generate_suggested_replies(REVIEWS), "suggested_replies.json", {"r1": "ok"}
+            )
+        self.assertEqual(cmd[cmd.index("-m") + 1], ai_reply.DEFAULT_GEN_MODEL)
+        self.assertTrue(any(f'model_reasoning_effort="{ai_reply.DEFAULT_GEN_EFFORT}"' in a for a in cmd))
 
 
 if __name__ == "__main__":

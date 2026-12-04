@@ -10,7 +10,7 @@ Two layers, both on the private R2 bucket:
 Concurrency: the table is the only shared mutable object, and ONLY the
 consolidation job writes it (matrix sync jobs just read). Each pending file has a
 unique name (``{appcode}__{store}__{reviewId}``), so parallel reply runs never
-collide. That is the whole write-safety design — see automation.md.
+collide. That is the whole write-safety design — see review.md.
 
 LanceDB / pyarrow are imported lazily inside the table helpers so modules that
 only touch pending files (post_reply.py) don't need those libraries installed.
@@ -21,11 +21,19 @@ import logging
 import os
 
 from common import publish
+from common.state_manager import now_iso
 
 
 LOG = logging.getLogger(__name__)
 
 TABLE_NAME = "replies"
+
+# The dashboard "View corpus" page reads ONE public snapshot file (like the app
+# index). These are the columns it shows, INCLUDING the 1024-float ``vector`` (the
+# viewer lets you inspect/copy it). Keeping the vector bloats the file ~10KB/row,
+# acceptable for the current small corpus; drop it here if the corpus grows large.
+SNAPSHOT_FILENAME = "corpus.json"
+_SNAPSHOT_COLUMNS = ["key", "app", "type", "store", "rating", "lang", "review", "reply", "created_at", "model", "vector"]
 
 # SQL filters for the three rating bands (see rating_band). Kept as rating ranges
 # so the table needs no extra band column.
@@ -141,16 +149,29 @@ def has_corpus() -> bool:
         return False
 
 
-def search(vector, *, type, rating_band, app=None, limit=20) -> list[dict]:
-    """Nearest human replies in the same band+type, preferring the same app.
+def search(vector, *, type, rating_band, app=None, lang=None, limit=20) -> list[dict]:
+    """Nearest human replies in the same band+type, preferring same lang then app.
 
-    Returns rows with an added ``similarity`` (cosine, 1.0 = identical). Empty
-    when the corpus does not exist yet.
+    Preference ladder (first tier with any rows wins): when ``lang`` is given it is
+    the TOP filter — same app+lang, then any app+lang; with no ``lang`` (the
+    default, and the widen call) it is same app, then any app. The gate-aware
+    widening from same-lang to any-lang lives in ``rag.retrieve_examples``: this
+    just returns [] when no same-language rows exist so the caller can widen.
+
+    NOTE: the ``lang`` column is the review's ``territory_or_language`` — a real
+    language code for Google Play (``reviewerLanguage``) but a territory for the
+    App Store (Apple exposes no review language), so same-lang is a same-territory
+    proxy there. Harmless: it only reorders within the gate, never relaxes it.
+
+    Returns rows with an added ``similarity`` (cosine, 1.0 = identical). Empty when
+    the corpus does not exist yet.
     """
     table = _get_table()
     if table is None:
         return []
     band_filter = _BAND_FILTERS.get(rating_band, _BAND_FILTERS["neg"])
+    type_band = f"type = '{_escape(type)}' AND {band_filter}"
+    lang_clause = f" AND lang = '{_escape(lang)}'" if lang else ""
 
     def _run(where: str) -> list[dict]:
         rows = (
@@ -160,12 +181,16 @@ def search(vector, *, type, rating_band, app=None, limit=20) -> list[dict]:
             row["similarity"] = 1.0 - float(row.get("_distance", 1.0))
         return rows
 
-    rows: list[dict] = []
+    # Same app first, then any app — each honoring the language filter when set.
+    tiers = []
     if app:
-        rows = _run(f"app = '{_escape(app)}' AND type = '{_escape(type)}' AND {band_filter}")
-    if not rows:
-        rows = _run(f"type = '{_escape(type)}' AND {band_filter}")
-    return rows
+        tiers.append(f"app = '{_escape(app)}' AND {type_band}{lang_clause}")
+    tiers.append(f"{type_band}{lang_clause}")
+    for where in tiers:
+        rows = _run(where)
+        if rows:
+            return rows
+    return []
 
 
 def upsert(row: dict) -> None:
@@ -177,6 +202,56 @@ def upsert(row: dict) -> None:
         .when_not_matched_insert_all()
         .execute([row])
     )
+
+
+def export_rows() -> list[dict]:
+    """Every corpus row (``_SNAPSHOT_COLUMNS``, including the ``vector``) for the
+    dashboard viewer. Empty when the table does not exist yet.
+    """
+    table = _get_table()
+    if table is None:
+        return []
+    arrow = table.to_arrow()
+    columns = [name for name in _SNAPSHOT_COLUMNS if name in arrow.column_names]
+    return arrow.select(columns).to_pylist()
+
+
+def _snapshot_key() -> str:
+    prefix = publish._require_env("R2_DATA_PREFIX").strip("/")
+    return f"{prefix}/{SNAPSHOT_FILENAME}"
+
+
+def publish_snapshot() -> int:
+    """Write the public corpus snapshot (``{R2_DATA_PREFIX}/corpus.json``) that the
+    dashboard "View corpus" page reads. Returns the row count.
+
+    Reuses ``publish.put_json`` (same content-type + no-cache as the other
+    dashboard files). Called after every write to the table — the consolidation
+    job (folded human replies) and the feed/clear action — so the viewer stays in
+    step with the live corpus without a separate workflow.
+    """
+    rows = export_rows()
+    rows.sort(key=lambda row: row.get("created_at") or "", reverse=True)  # newest first
+    payload = {"generated_at": now_iso(), "count": len(rows), "rows": rows}
+    publish.put_json(_snapshot_key(), payload)
+    LOG.info("Published corpus snapshot with %d row(s)", len(rows))
+    return len(rows)
+
+
+def delete(key: str) -> bool:
+    """Remove one corpus row by ``key``. Returns False when the table is absent.
+
+    Used by the dashboard's per-row delete. No-op (returns True) when the key is
+    simply not present — ``table.delete`` matches nothing and leaves the table as
+    is, which is the desired idempotent outcome.
+    """
+    table = _get_table()
+    if table is None:
+        LOG.info("Delete corpus row %s: table does not exist yet — nothing to delete", key)
+        return False
+    table.delete(f"key = '{_escape(key)}'")
+    LOG.info("Deleted corpus row key=%s", key)
+    return True
 
 
 def clear() -> None:

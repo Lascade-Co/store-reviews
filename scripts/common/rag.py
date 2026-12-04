@@ -47,6 +47,7 @@ def retrieve_examples(
     app,
     type,
     rating,
+    lang=None,
     k=None,
     threshold=None,
     ready_fn=None,
@@ -54,7 +55,11 @@ def retrieve_examples(
     search_fn=None,
 ) -> list[dict]:
     """Return up to ``k`` ``{"review", "reply"}`` examples, or ``[]`` when the gate
-    fails. ``ready_fn``/``embed_fn``/``search_fn`` are injectable for tests."""
+    fails. When ``lang`` is given, prefer same-language precedent and widen to any
+    language only if too few clear the gate (BGE-M3 keeps cross-lingual matches
+    close; the reply is still written in the review's language, borrowing only the
+    tone/structure from a differing-language example).
+    ``ready_fn``/``embed_fn``/``search_fn`` are injectable for tests."""
     k = K if k is None else k
     threshold = THRESHOLD if threshold is None else threshold
     ready_fn = ready_fn or corpus.has_corpus
@@ -82,17 +87,27 @@ def retrieve_examples(
         if not vectors:
             LOG.info("RAG retrieve: embedding produced no vector — review goes to manual")
             return []
-        rows = search_fn(vectors[0], type=type, rating_band=band, app=app, limit=k * 4)
+
+        def _search_and_score(use_lang):
+            rows = search_fn(vectors[0], type=type, rating_band=band, app=app, lang=use_lang, limit=k * 4)
+            ranked = sorted(rows, key=lambda row: row.get("similarity", 0.0), reverse=True)
+            return ranked, [row for row in ranked if row.get("similarity", 0.0) >= threshold]
+
+        scored, qualifying = _search_and_score(lang or None)
+        if lang and len(qualifying) < k:
+            LOG.info(
+                "RAG retrieve: only %d same-language (%s) qualifier(s) < %d — widening to any language",
+                len(qualifying), lang, k,
+            )
+            scored, qualifying = _search_and_score(None)
     except Exception:
         LOG.warning("RAG retrieval failed; proceeding without examples", exc_info=True)
         return []
 
-    scored = sorted(rows, key=lambda row: row.get("similarity", 0.0), reverse=True)
     LOG.info("RAG retrieve: %d candidate(s) in band=%s type=%s (app=%s)", len(scored), band, type, app)
     for row in scored:
         LOG.info("  RAG candidate key=%s similarity=%.4f", row.get("key"), row.get("similarity", 0.0))
 
-    qualifying = [row for row in scored if row.get("similarity", 0.0) >= threshold]
     if len(qualifying) < k:
         LOG.info(
             "RAG gate CLOSED: %d/%d examples >= %.2f (app=%s type=%s band=%s) — review goes to manual",

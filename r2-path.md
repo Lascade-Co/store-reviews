@@ -10,6 +10,12 @@ holds hashes and ids only.
 s3://<R2_BUCKET>/ r2 bucket = repo name
 │
 ├── <R2_DATA_PREFIX>/                      ← dashboard review files (one per app)
+│   ├── index.json                            the dashboard's app list + unread
+│   │                                         badges (left rail); written by the
+│   │                                         publish-index job after every sync
+│   ├── corpus.json                           the "View corpus" snapshot — every
+│   │                                         review→reply example (incl. vector);
+│   │                                         written after each corpus write
 │   ├── D1AS_D1IS.json                        Airlines70   — the pending-review list
 │   ├── M4AS_M4IS.json                        Flight Deals    the dashboard reads &
 │   ├── D1AF.json                             Flights70       the reply workflow updates
@@ -40,6 +46,8 @@ s3://<R2_BUCKET>/ r2 bucket = repo name
 
 | What | R2 path | Written by | Read by |
 |---|---|---|---|
+| **Dashboard index** (app rail + badges) | `<R2_DATA_PREFIX>/index.json` | `publish_index.py` (`publish-index` job, after sync) | the dashboard (left rail) |
+| **Corpus snapshot** (viewer) | `<R2_DATA_PREFIX>/corpus.json` | `corpus.publish_snapshot` (after `consolidate_corpus` + `corpus_action` feed/clear) | the dashboard "View corpus" page |
 | **Dashboard review file** (per app) | `<R2_DATA_PREFIX>/<appcode>.json` | `publish.py` (sync run) + `post_reply.py` (on reply) | the dashboard; reply workflow |
 | **Review state** (per app+provider) | `<R2_DATA_PREFIX>/state/<appcode>/<provider>.json` | `state_manager.save_state` / `prune_and_save` (ETag conditional put + merge-on-conflict) | `state_manager.load_state` (sync + reply) |
 | **Corpus pending** (per human reply) | `<R2_CORPUS_PREFIX>/pending/<appcode>__<store>__<reviewId>.json` | `post_reply._capture_corpus` → `corpus.write_pending` | `consolidate_corpus.py`, then **deleted** on success |

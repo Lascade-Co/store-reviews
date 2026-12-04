@@ -1,19 +1,24 @@
-"""Workflow entry for the dashboard's corpus actions: feed and clear.
+"""Workflow entry for the dashboard's corpus actions: feed, edit, clear, delete.
 
-Dispatched by reply-review.yml when the dashboard Feed / Clear button fires — the
+Dispatched by reply-review.yml when a dashboard corpus control fires — the
 workflow's ``action`` input routes to the matching job, which runs this script
 with ``CORPUS_ACTION`` set. Inputs arrive as environment variables:
 
-  CORPUS_ACTION = "feed" | "clear"
-  APP_CODE      = current app's appcode (feed rows are tagged with it)
-  APP_TYPE      = app category from apps.json (default type for fed rows)
-  PAYLOAD       = feed mode: JSON array (or a single object) of
-                  {review, reply, rating, [type], [lang], [store], [key]}
+  CORPUS_ACTION = "feed" | "edit" | "clear" | "delete"
+  APP_CODE      = current app's appcode (feed/edit rows are tagged with it)
+  APP_TYPE      = app category from apps.json (default type for fed rows; edit
+                  carries its own type in the payload, so this may be empty)
+  PAYLOAD       = feed/edit: JSON array (or a single object) of
+                  {review, reply, rating, [type], [lang], [store], [key],
+                  [created_at]}
+  KEY           = delete: the key of the single corpus row to remove
 
 ``feed`` embeds each review and upserts it into the LanceDB corpus immediately —
 the same write the consolidation job does for a captured human reply, so it is
 how examples (real seeds or test data) enter the corpus without waiting for the
-capture loop. ``clear`` drops the whole corpus table. Both run in a job that
+capture loop. ``edit`` is the same embed+upsert carrying an existing ``key``, so
+it replaces that row in place (re-embedding the new text). ``clear`` drops the
+whole corpus table; ``delete`` removes one row by ``KEY``. All run in a job that
 shares the ``corpus-consolidate`` concurrency group, so they never write the
 table while consolidation is writing it.
 """
@@ -122,20 +127,50 @@ def run_feed(app: str, app_type: str, raw_payload: str) -> int:
     return 0
 
 
+def _refresh_snapshot() -> None:
+    """Re-publish the dashboard viewer snapshot after a table write. Best-effort:
+    the primary action already succeeded, so a snapshot failure only logs."""
+    try:
+        corpus.publish_snapshot()
+    except Exception:
+        LOG.warning("Could not publish corpus snapshot; the viewer may be stale", exc_info=True)
+
+
+def run_delete(key: str) -> int:
+    """Remove one corpus row by key (dashboard per-row delete). Returns rc."""
+    if not key:
+        LOG.error("KEY is required for delete")
+        return 1
+    corpus.delete(key)
+    return 0
+
+
 def main() -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     action = os.environ.get("CORPUS_ACTION", "").strip().lower()
     LOG.info("Corpus action: %s", action or "(none)")
     if action == "clear":
         corpus.clear()
+        _refresh_snapshot()  # reflect the now-empty corpus in the viewer
         return 0
-    if action == "feed":
-        return run_feed(
+    if action == "delete":
+        rc = run_delete(os.environ.get("KEY", "").strip())
+        if rc == 0:
+            _refresh_snapshot()  # the removed row is gone from the viewer now
+        return rc
+    # feed (new seed) and edit (upsert carrying an existing key) are the SAME
+    # embed+upsert; edit just replaces the keyed row in place. run_feed handles
+    # both — a record with a key updates it, one without gets a content-hash key.
+    if action in ("feed", "edit"):
+        rc = run_feed(
             os.environ.get("APP_CODE", "").strip(),
             os.environ.get("APP_TYPE", "").strip(),
             os.environ.get("PAYLOAD", ""),
         )
-    LOG.error("CORPUS_ACTION must be 'feed' or 'clear', got %r", action)
+        if rc == 0:
+            _refresh_snapshot()  # upserted rows are live immediately — show them now
+        return rc
+    LOG.error("CORPUS_ACTION must be one of feed/edit/clear/delete, got %r", action)
     return 2
 
 

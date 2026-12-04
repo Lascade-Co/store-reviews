@@ -17,9 +17,9 @@ def prune(reviews: dict, posted_ids=None) -> dict:
 
 
 class PruneStateTests(unittest.TestCase):
-    def test_windows_are_seven_and_two_days(self):
+    def test_both_windows_are_seven_days(self):
         self.assertEqual(OPEN_POLL_WINDOW_DAYS, 7)
-        self.assertEqual(REPLY_EDIT_WINDOW_DAYS, 2)
+        self.assertEqual(REPLY_EDIT_WINDOW_DAYS, 7)
 
     def test_open_review_kept_while_recent_dropped_when_old(self):
         # The un-replied window is 7 days: a 10-day-old open review is dropped.
@@ -34,11 +34,13 @@ class PruneStateTests(unittest.TestCase):
         # ids of pruned reviews are kept for dedup
         self.assertEqual(set(state["posted_ids"]), {"recent", "old"})
 
-    def test_replied_review_kept_inside_edit_window_dropped_after(self):
+    def test_replied_review_kept_inside_seven_day_window_dropped_after(self):
+        # Replied reviews now share the 7-day window: a 3-day-old reply is kept,
+        # a 10-day-old one is dropped (auto-replies thus stay shown ~7 days).
         state = prune(
             {
-                "fresh_reply": {"replied_at": days_ago(1)},
-                "stale_reply": {"replied_at": days_ago(3)},
+                "fresh_reply": {"replied_at": days_ago(3)},
+                "stale_reply": {"replied_at": days_ago(10)},
             }
         )
         self.assertIn("fresh_reply", state["reviews"])

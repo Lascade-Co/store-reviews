@@ -4,12 +4,15 @@ from unittest.mock import Mock, patch
 import base64
 import json
 
+import providers.playstore as playstore
 from providers.playstore import (
     _has_developer_reply,
     _prepare_reply,
     _review_id,
     _service_account_info,
+    _suggest_batch,
     _timestamp_value,
+    _vet_autosend,
     fetch_reviews,
     normalize_entry,
     reply_to_review,
@@ -188,6 +191,53 @@ class PlayStoreTests(unittest.TestCase):
 
             with self.assertRaises(RuntimeError):
                 reply_to_review(Mock(token="access-token"), "play-1", "Thanks")
+
+
+class SuggestAndVetGlueTests(unittest.TestCase):
+    """The RAG-gate batch and the auto-send vetter that reuses its cached items."""
+
+    def test_suggest_batch_gates_caches_items_and_sends_only_gated_to_codex(self):
+        gated, closed = review("g1"), review("g2")
+        closed["comments"][0]["userComment"]["text"] = "no examples"
+
+        def fake_retrieve(body, **kw):
+            return [{"review": "x", "reply": "y"}] if body == "Excellent app" else []
+
+        with patch("providers.playstore.retrieve_examples", side_effect=fake_retrieve), \
+             patch("providers.playstore.generate_suggested_replies", return_value={"g1": "Thanks!"}) as gen, \
+             patch.dict("os.environ", {"APP_CODE": "D1AP", "APP_TYPE": "flight"}):
+            result = _suggest_batch([gated, closed])
+
+        self.assertEqual(result, {"g1": "Thanks!"})
+        self.assertEqual([it["id"] for it in gen.call_args.args[0]], ["g1"])
+        self.assertIn("g1", playstore._BATCH_ITEMS)
+        self.assertNotIn("g2", playstore._BATCH_ITEMS)
+
+    def test_vet_autosend_reuses_cache_without_a_second_retrieval(self):
+        playstore._BATCH_ITEMS.clear()
+        playstore._BATCH_ITEMS["g1"] = {
+            "id": "g1", "platform": "Google Play", "rating": 5,
+            "title": "", "body": "Excellent app", "examples": [{"review": "x", "reply": "y"}],
+        }
+        captured = {}
+
+        def fake_vet(items):
+            captured["items"] = items
+            return {"g1": items[0]["reply"]}
+
+        with patch("providers.playstore.vet_for_autosend", side_effect=fake_vet), \
+             patch("providers.playstore.retrieve_examples") as retr:
+            approved = _vet_autosend({"g1": "Thanks!"})
+
+        self.assertEqual(approved, {"g1": "Thanks!"})
+        retr.assert_not_called()
+        self.assertEqual(captured["items"][0]["reply"], "Thanks!")
+
+    def test_vet_autosend_skips_drafts_not_in_cache(self):
+        playstore._BATCH_ITEMS.clear()
+        with patch("providers.playstore.vet_for_autosend", side_effect=lambda items: {}) as vet:
+            self.assertEqual(_vet_autosend({"ghost": "x"}), {})
+        self.assertEqual(vet.call_args.args[0], [])
 
 
 if __name__ == "__main__":

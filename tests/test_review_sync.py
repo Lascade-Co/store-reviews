@@ -1,7 +1,7 @@
 import unittest
 from unittest.mock import Mock, patch
 
-from common.review_sync import collect_new_reviews, select_new_reviews
+from common.review_sync import collect_new_reviews, reply_hash, select_new_reviews
 
 
 def review(review_id: str) -> dict:
@@ -13,14 +13,17 @@ def _id(item: dict) -> str:
 
 
 class AutoReplyTests(unittest.TestCase):
-    """Auto-send fires iff the app opted in AND the RAG gate produced a reply.
+    """Auto-send fires iff the app opted in, the RAG gate produced a reply, AND
+    the vetter approved it.
 
     The gate (>= K strong human-precedent examples) lives upstream in the
     suggestion_generator, so here a present suggestion means the gate passed and
-    an absent one (None) means it closed — there is no rating floor.
+    an absent one (None) means it closed. The vetter (judge loop) decides which
+    drafts are safe to send; ``approved`` simulates its verdict — None = approve
+    every draft unchanged, {} = hold all, a dict = the revised text(s) to send.
     """
 
-    def _collect(self, *, suggestion, rating, auto_enabled, reply_sender=None):
+    def _collect(self, *, suggestion, rating, auto_enabled, reply_sender=None, approved=None):
         state = {"last_review_id": "r0", "reviews": {"r0": {}}, "posted_ids": ["r0"]}
         reviews = [review("r1"), review("r0")]  # r1 is new, r0 is the boundary
 
@@ -39,6 +42,8 @@ class AutoReplyTests(unittest.TestCase):
 
         # suggestion is the reply string (gate passed) or None (gate closed).
         suggestions = {"r1": suggestion} if suggestion is not None else {}
+        # Default vetter approves every draft unchanged; override via `approved`.
+        vetter = (lambda drafts: dict(drafts)) if approved is None else (lambda drafts: dict(approved))
         with patch("common.review_sync.save_state"):
             entries = collect_new_reviews(
                 "playstore", reviews, state, initial_sync=False,
@@ -46,6 +51,7 @@ class AutoReplyTests(unittest.TestCase):
                 reply_sent_key="google_reply_sent", stop_at_boundary=False,
                 suggestion_generator=lambda new: suggestions,
                 reply_sender=reply_sender, auto_reply_enabled=auto_enabled,
+                autosend_vetter=vetter,
             )
         return entries, state
 
@@ -104,6 +110,62 @@ class AutoReplyTests(unittest.TestCase):
         self.assertFalse(recorded.get("auto_replied"))
         self.assertFalse(recorded.get("google_reply_sent"))
         self.assertNotIn("last_sent_reply_hash", recorded)
+
+    def test_not_sent_when_vetter_holds_the_draft(self):
+        # The gate produced a draft, but the vetter approved nothing -> no send;
+        # the draft is still shown on the dashboard for a human.
+        sender = Mock()
+        entries, _ = self._collect(
+            suggestion="Thanks!", rating=5, auto_enabled=True, reply_sender=sender, approved={},
+        )
+        sender.assert_not_called()
+        self.assertFalse(entries[0]["auto_replied"])
+        self.assertEqual(entries[0]["suggested_reply"], "Thanks!")
+
+    def test_vetter_revision_is_the_text_actually_sent(self):
+        # When the vetting loop regenerates, the REVISED reply is sent/recorded,
+        # while the dashboard draft keeps the original suggestion.
+        sender = Mock()
+        entries, state = self._collect(
+            suggestion="Thanks!", rating=5, auto_enabled=True, reply_sender=sender,
+            approved={"r1": "Revised, safer reply."},
+        )
+        sender.assert_called_once_with("r1", "Revised, safer reply.")
+        self.assertEqual(entries[0]["reply_text"], "Revised, safer reply.")
+        self.assertEqual(entries[0]["suggested_reply"], "Thanks!")  # draft unchanged
+        self.assertEqual(
+            state["reviews"]["r1"]["last_sent_reply_hash"], reply_hash("Revised, safer reply.")
+        )
+
+    def _save_count(self, *, suggestion, auto_enabled, reply_sender):
+        """Run a 1-new-review collect and return how many times save_state fired."""
+        state = {"last_review_id": "r0", "reviews": {"r0": {}}, "posted_ids": ["r0"]}
+        reviews = [review("r1"), review("r0")]
+        suggestions = {"r1": suggestion} if suggestion is not None else {}
+        with patch("common.review_sync.save_state") as save:
+            collect_new_reviews(
+                "playstore", reviews, state, initial_sync=False,
+                review_id_getter=_id, normalizer=lambda r, s: {"review_id": r["id"], "suggested_reply": s},
+                reply_sent_key="google_reply_sent", stop_at_boundary=False,
+                suggestion_generator=lambda new: suggestions,
+                reply_sender=reply_sender, auto_reply_enabled=auto_enabled,
+                autosend_vetter=lambda drafts: dict(drafts),
+            )
+        return save.call_count
+
+    def test_state_checkpointed_mid_loop_only_after_an_auto_send(self):
+        # An auto-send is an irreversible side effect: checkpoint mid-loop (1) AND
+        # at end-of-loop (1) so a crash can't cause a duplicate public reply.
+        self.assertEqual(
+            self._save_count(suggestion="Thanks!", auto_enabled=True, reply_sender=Mock()), 2
+        )
+
+    def test_state_saved_once_when_nothing_is_auto_sent(self):
+        # No send => no mid-loop network PUT per review; the single end-of-loop save
+        # is enough (re-collecting an un-replied review next run is idempotent).
+        self.assertEqual(
+            self._save_count(suggestion=None, auto_enabled=True, reply_sender=Mock()), 1
+        )
 
 
 class BoundarySelectionTests(unittest.TestCase):

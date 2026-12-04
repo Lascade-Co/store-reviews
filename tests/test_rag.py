@@ -64,6 +64,36 @@ class RetrieveExamplesTests(unittest.TestCase):
         embed.assert_not_called()  # model never loaded to query an empty corpus
         search_fn.assert_not_called()
 
+    def test_widens_to_any_language_when_too_few_same_language_qualify(self):
+        calls = []
+
+        def search_fn(vector, *, type, rating_band, app, lang, limit):
+            calls.append(lang)
+            if lang == "ml":
+                return _rows(0.99)  # only 1 clears 0.90 -> below K=3
+            return _rows(0.98, 0.96, 0.94)  # any-language has enough
+
+        result = rag.retrieve_examples(
+            "lovely app", app="D1AS", type="flight", rating=5, lang="ml", k=3,
+            ready_fn=lambda: True, embed_fn=Mock(return_value=[[0.0, 0.0]]), search_fn=search_fn,
+        )
+        self.assertEqual(len(result), 3)
+        self.assertEqual(calls, ["ml", None])  # same-language first, then widened
+
+    def test_keeps_same_language_without_widening_when_enough_qualify(self):
+        calls = []
+
+        def search_fn(vector, *, type, rating_band, app, lang, limit):
+            calls.append(lang)
+            return _rows(0.99, 0.97, 0.95)
+
+        result = rag.retrieve_examples(
+            "lovely app", app="D1AS", type="flight", rating=5, lang="ml", k=3,
+            ready_fn=lambda: True, embed_fn=Mock(return_value=[[0.0, 0.0]]), search_fn=search_fn,
+        )
+        self.assertEqual(len(result), 3)
+        self.assertEqual(calls, ["ml"])  # no widening needed
+
     def test_retrieval_failure_degrades_to_no_examples(self):
         result = rag.retrieve_examples(
             "lovely app", app="D1AS", type="flight", rating=5,

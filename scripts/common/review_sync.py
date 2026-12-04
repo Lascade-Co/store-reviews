@@ -69,6 +69,7 @@ def collect_new_reviews(
     suggestion_generator=None,
     reply_sender=None,
     auto_reply_enabled: bool = False,
+    autosend_vetter=None,
 ) -> list[dict]:
     """Select new reviews, record them in state, return dashboard entries.
 
@@ -86,11 +87,13 @@ def collect_new_reviews(
 
     Auto-reply: when ``auto_reply_enabled`` (the app opted in via apps.json
     ``autoreply``) and a ``reply_sender(review_id, text)`` callable is supplied,
-    any generated reply is sent now and recorded like a manual reply
-    (``last_sent_reply_hash`` + ``replied_at`` + the reply flag) plus
-    ``auto_replied=True``. The RAG gate already guarantees a reply exists only
-    when there is strong human precedent, so there is no extra rating floor. A
-    send failure is logged and the review stays pending for a manual reply.
+    only replies the ``autosend_vetter(drafts) -> {id: approved_text}`` callable
+    returns are sent — the judge-backed vetting loop (see ai_reply.vet_for_autosend)
+    that confirms each draft is safe to send unedited, and may hand back a revised
+    text. Without a vetter nothing auto-sends. The sent reply is recorded like a
+    manual one (``last_sent_reply_hash`` + ``replied_at`` + the reply flag) plus
+    ``auto_replied=True``. A send failure is logged and the review stays pending
+    for a manual reply; an unapproved review keeps its dashboard draft.
     """
     if initial_sync:
         # Baseline only: mark every existing review as seen (posted_ids), record
@@ -112,6 +115,14 @@ def collect_new_reviews(
 
     new_reviews = select_new_reviews(reviews, state, review_id_getter, stop_at_boundary)
     suggestions = suggestion_generator(new_reviews) if (new_reviews and suggestion_generator) else {}
+    # Auto-send gate: only the vetter-approved (judge-passed, possibly revised)
+    # replies may be sent unattended. No vetter, auto-reply off, or no drafts =>
+    # nothing auto-sends and every review keeps its dashboard draft.
+    approved = (
+        autosend_vetter(suggestions)
+        if (auto_reply_enabled and autosend_vetter and reply_sender is not None and suggestions)
+        else {}
+    )
     entries: list[dict] = []
     if new_reviews:
         LOG.info("Collected %d new %s review(s) for the dashboard", len(new_reviews), provider)
@@ -120,13 +131,14 @@ def collect_new_reviews(
             suggested_reply = suggestions.get(review_id)
             entry = normalizer(review, suggested_reply)
 
-            # Auto-reply when the app opted in and the RAG gate produced a reply.
-            # The gate (>= K strong human-precedent examples) is the safety bar;
-            # a send failure leaves the review pending for a manual reply.
+            # Auto-send only the vetter-approved (and possibly revised) reply.
+            # The RAG gate selects candidates; the vetting loop confirms each is
+            # safe to send unedited. A send failure leaves the review pending.
             auto_sent = False
-            if auto_reply_enabled and suggested_reply and reply_sender is not None:
+            sent_text = approved.get(review_id)
+            if sent_text and reply_sender is not None:
                 try:
-                    reply_sender(review_id, suggested_reply)
+                    reply_sender(review_id, sent_text)
                     auto_sent = True
                     LOG.info("Auto-replied to %s review %s", provider, review_id)
                 except Exception:
@@ -145,15 +157,20 @@ def collect_new_reviews(
                 values[reply_sent_key] = True
                 values["auto_replied"] = True
                 values["replied_at"] = now_iso()
-                values["last_sent_reply_hash"] = reply_hash(suggested_reply)
+                values["last_sent_reply_hash"] = reply_hash(sent_text)
             upsert_review(state, review_id, **values)
             mark_posted(state, review_id)
-            save_state(provider, state)
-
             if auto_sent:
                 entry["auto_replied"] = True
                 entry["replied"] = True
-                entry["reply_text"] = suggested_reply
+                entry["reply_text"] = sent_text
+                # Checkpoint to R2 now, mid-loop: an auto-reply was actually SENT, so
+                # a crash before the end-of-loop save must not let the next run
+                # re-collect and re-send it (a duplicate PUBLIC reply). When no reply
+                # was sent, the single end-of-loop save (below) is enough — a
+                # re-collected un-replied review next run is harmless and idempotent —
+                # so we avoid a network state PUT on every review.
+                save_state(provider, state)
             entries.append(entry)
         state["last_review_id"] = review_id_getter(reviews[0])
         save_state(provider, state)

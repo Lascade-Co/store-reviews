@@ -2,34 +2,41 @@ name: Reply to Review
 run-name: "${{ inputs.action || 'reply' }} · ${{ inputs.app_code }} · ${{ inputs.review_id || 'ALL' }}"
 
 # Workflow 2 of the web dashboard: dispatched from the browser (fine-grained
-# PAT with Actions read/write on this repo). One entry point, three actions
-# routed by the `action` input to a dedicated job (least-privilege: only `reply`
-# gets store credentials; `feed`/`clear` are R2-only):
-#   reply  — send a dashboard-approved reply (Reply / Send All). Single mode:
-#            platform + review_id + reply_text; batch mode: replies = JSON list.
-#            Resolves the app from apps.json, sends to the store, updates state,
-#            and rebuilds the app's R2 file so replied reviews drop off.
-#   feed   — embed review->reply example pairs (payload = JSON) and upsert them
-#            into the RAG corpus immediately (seed/test data).
-#   clear  — drop the whole RAG corpus table (reset).
-# feed/clear share the `corpus-consolidate` concurrency group so they never write
-# the LanceDB table while the sync's consolidation job is writing it.
+# PAT with Actions read/write on this repo). One entry point, actions routed by
+# the `action` input to a dedicated job (least-privilege: only `reply` gets store
+# credentials; the corpus actions are R2-only):
+#   reply         — send a dashboard-approved reply (Reply / Send All). Single
+#            mode: platform + review_id + reply_text; batch mode: replies = JSON
+#            list. Resolves the app from apps.json, sends to the store, updates
+#            state, and rebuilds the app's R2 file so replied reviews drop off.
+#   feed / edit   — embed review->reply pair(s) (payload = JSON) and upsert into
+#            the RAG corpus immediately. `edit` is an upsert carrying an existing
+#            row `key`, so it replaces that row in place (re-embedding its text).
+#   clear / delete — `clear` drops the whole corpus table; `delete` removes one
+#            row by `key`. Neither embeds, so they run in the lean (no-model) job.
+# The corpus jobs share the `corpus-consolidate` concurrency group so they never
+# write the LanceDB table while the sync's consolidation job is writing it. All
+# corpus actions re-publish the public corpus.json snapshot for the viewer page.
 
 on:
   workflow_dispatch:
     inputs:
       action:
-        description: "What to do: reply | feed | clear"
+        description: "What to do: reply | feed | edit | clear | delete"
         required: false
         type: choice
-        options: [reply, feed, clear]
+        options: [reply, feed, edit, clear, delete]
         default: reply
       app_code:
         description: "The app's appcode (from apps.json)"
         required: true
         type: string
       payload:
-        description: "feed mode: JSON array (or object) of {review, reply, rating}"
+        description: "feed/edit mode: JSON array (or object) of {review, reply, rating, [key]}"
+        required: false
+        type: string
+      key:
+        description: "edit/delete mode: the corpus row key to update or remove"
         required: false
         type: string
       reply_all:
@@ -163,11 +170,11 @@ jobs:
         uses: Lascade-Co/actions/actions/seal-upload@seal-v1
 
   feed:
-    name: Feed corpus examples
-    if: ${{ inputs.action == 'feed' }}
+    name: Feed / edit corpus examples
+    if: ${{ inputs.action == 'feed' || inputs.action == 'edit' }}
     runs-on: ubuntu-latest
     # Reads R2 secrets, so (per the sealed-workflow policy) it runs in an allowed
-    # environment. No store credentials — feed only writes the corpus.
+    # environment. No store credentials — feed/edit only write the corpus.
     environment: production
     timeout-minutes: 15
     permissions:
@@ -185,17 +192,28 @@ jobs:
       - name: Checkout Repository
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
       - name: Resolve app from apps.json
-        # The dashboard knows only the appcode; look up the app category (type)
-        # so fed rows are tagged for type-scoped retrieval.
+        # Feed (new seeds) needs the app's category (type) from apps.json so rows
+        # are tagged for type-scoped retrieval. Edit already carries type+app in
+        # its payload, so a corpus row whose app was removed from apps.json must
+        # still be editable — tolerate a miss for edit (emit empty type) instead
+        # of failing the job, which the dashboard can't observe.
         id: app
+        env:
+          ACTION: ${{ inputs.action }}
         run: |
           set -euo pipefail
           obj="$(jq -c --arg c "${APP_CODE}" '.apps[] | select(.appcode == $c)' apps.json)"
           if [ -z "${obj}" ]; then
-            echo "No app in apps.json has appcode '${APP_CODE}'." >&2
-            exit 1
+            if [ "${ACTION}" = "edit" ]; then
+              echo "App '${APP_CODE}' not in apps.json; proceeding (edit carries its own type)." >&2
+              echo "type=" >> "$GITHUB_OUTPUT"
+            else
+              echo "No app in apps.json has appcode '${APP_CODE}'." >&2
+              exit 1
+            fi
+          else
+            echo "type=$(echo "${obj}" | jq -r '.type // ""')" >> "$GITHUB_OUTPUT"
           fi
-          echo "type=$(echo "${obj}" | jq -r '.type // ""')" >> "$GITHUB_OUTPUT"
       - name: Setup Python
         uses: actions/setup-python@42375524e23c412d93fb67b49958b491fce71c38
         with:
@@ -210,23 +228,26 @@ jobs:
         with:
           path: ${{ github.workspace }}/.fastembed_cache
           key: fastembed-bge-m3-v1
-      - name: Feed examples into the corpus
+      - name: Feed / edit corpus examples
         env:
-          CORPUS_ACTION: feed
+          CORPUS_ACTION: ${{ inputs.action }}
           APP_TYPE: ${{ steps.app.outputs.type }}
           PAYLOAD: ${{ inputs.payload }}
+          KEY: ${{ inputs.key }}
           FASTEMBED_CACHE_PATH: ${{ github.workspace }}/.fastembed_cache
           R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          # Needed to publish the public corpus.json snapshot for the viewer page.
+          R2_DATA_PREFIX: ${{ secrets.R2_DATA_PREFIX }}
         run: python scripts/corpus_action.py
       - if: always()
         uses: Lascade-Co/actions/actions/seal-upload@seal-v1
 
   clear:
-    name: Clear corpus
-    if: ${{ inputs.action == 'clear' }}
+    name: Clear / delete corpus
+    if: ${{ inputs.action == 'clear' || inputs.action == 'delete' }}
     runs-on: ubuntu-latest
     environment: production
     timeout-minutes: 10
@@ -249,13 +270,16 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install -r requirements.txt
-      - name: Clear the corpus table
+      - name: Clear the table / delete one row
         env:
-          CORPUS_ACTION: clear
+          CORPUS_ACTION: ${{ inputs.action }}
+          KEY: ${{ inputs.key }}
           R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          # Needed to publish the public corpus.json snapshot for the viewer page.
+          R2_DATA_PREFIX: ${{ secrets.R2_DATA_PREFIX }}
         run: python scripts/corpus_action.py
       - if: always()
         uses: Lascade-Co/actions/actions/seal-upload@seal-v1

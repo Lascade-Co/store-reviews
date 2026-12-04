@@ -1,0 +1,86 @@
+"""Build the dashboard-wide index (``{R2_DATA_PREFIX}/index.json``).
+
+The combined (WhatsApp-web) dashboard loads its left rail — every app plus an
+"unread" badge — from ONE small file, then lazy-loads a per-app review file only
+when that app is clicked. This script writes that one file.
+
+It runs as a SINGLE job AFTER every per-app sync job (like consolidate_corpus),
+so there is exactly one writer and no concurrent-write race: it reads apps.json
+for the app list, downloads each app's already-published ``{appcode}.json`` from
+R2, counts the reviews still needing a human reply, and uploads the summary.
+
+Resilient by design: an app whose data file is missing or unreadable (e.g. its
+sync job failed, or it has never run) is still listed with ``pending: 0`` rather
+than dropped, so the rail always shows the full app roster.
+"""
+
+import json
+import logging
+import os
+
+from common import publish
+from common.state_manager import now_iso
+
+
+LOG = logging.getLogger(__name__)
+
+INDEX_FILENAME = "index.json"
+
+
+def _index_key() -> str:
+    prefix = publish._require_env("R2_DATA_PREFIX").strip("/")
+    return f"{prefix}/{INDEX_FILENAME}"
+
+
+def _pending_count(payload: dict | None) -> int:
+    """Reviews still awaiting a human reply (auto-replied ones are informational)."""
+    if not isinstance(payload, dict):
+        return 0
+    reviews = payload.get("reviews")
+    if not isinstance(reviews, list):
+        return 0
+    return sum(1 for review in reviews if isinstance(review, dict) and not review.get("auto_replied"))
+
+
+def _load_apps() -> list[dict]:
+    with open("apps.json", encoding="utf-8") as handle:
+        data = json.load(handle)
+    apps = data.get("apps") if isinstance(data, dict) else None
+    return [app for app in apps or [] if isinstance(app, dict) and app.get("appcode")]
+
+
+def build_index(apps: list[dict]) -> dict:
+    summaries: list[dict] = []
+    for app in apps:
+        app_code = str(app.get("appcode", "")).strip()
+        if not app_code:
+            continue
+        payload = publish.download_current(app_code)  # reads {prefix}/{appcode}.json
+        summaries.append(
+            {
+                "appcode": app_code,
+                "appname": str(app.get("appname") or app_code),
+                "pending": _pending_count(payload),
+                "updated_at": payload.get("generated_at") if isinstance(payload, dict) else None,
+            }
+        )
+    # Most-pending first: the rail shows what needs attention at the top.
+    summaries.sort(key=lambda item: item.get("pending", 0), reverse=True)
+    return {"generated_at": now_iso(), "apps": summaries}
+
+
+def upload_index(index: dict) -> None:
+    publish.put_json(_index_key(), index)  # same content-type + no-cache as the per-app files
+    LOG.info("Published dashboard index with %d app(s)", len(index.get("apps", [])))
+
+
+def main() -> None:
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    apps = _load_apps()
+    if not apps:
+        LOG.warning("No apps in apps.json; writing an empty index")
+    upload_index(build_index(apps))
+
+
+if __name__ == "__main__":
+    main()

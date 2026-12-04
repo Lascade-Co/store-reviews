@@ -62,8 +62,18 @@ jobs:
     # race) and exactly one Slack notification is sent per run. The matrix
     # here is over APPS (one job per app), not providers.
     name: Sync ${{ matrix.app.appcode }}
-    needs: set-matrix
+    # Runs AFTER consolidate-corpus so this run's retrieval already sees the
+    # pending human replies folded in at the top of the run (no one-run lag).
+    # `always()` keeps the core sync independent of the corpus: a consolidation
+    # failure never blocks fetching/replying — retrieval just falls back to the
+    # previous corpus state (or to manual drafts) for that run.
+    needs: [set-matrix, consolidate-corpus]
+    if: ${{ always() && needs.set-matrix.result == 'success' }}
     strategy:
+      # Cap concurrent app jobs so a large apps.json doesn't fan out all at once —
+      # smooths the Codex usage-limit burst and avoids hammering the store APIs.
+      # Scales automatically: more apps just run in successive waves of 5.
+      max-parallel: 5
       fail-fast: false
       matrix:
         app: ${{ fromJson(needs.set-matrix.outputs.apps) }}
@@ -181,21 +191,74 @@ jobs:
           R2_BUCKET: ${{ secrets.R2_BUCKET }}
           R2_DATA_PREFIX: ${{ secrets.R2_DATA_PREFIX }}
           SITE_BASE_URL: ${{ secrets.SITE_BASE_URL }}
+          # Codex model + reasoning effort per role. Empty => ai_reply.py defaults
+          # (generation gpt-6.2-sol/medium, judge gpt-6.2-astra/medium). Set these
+          # as repo/org Actions variables to override without a code change. These
+          # are non-secret config, safe to show in the sealed logs.
+          CODEX_MODEL: ${{ vars.CODEX_MODEL }}
+          CODEX_REASONING_EFFORT: ${{ vars.CODEX_REASONING_EFFORT }}
+          CODEX_JUDGE_MODEL: ${{ vars.CODEX_JUDGE_MODEL }}
+          CODEX_JUDGE_EFFORT: ${{ vars.CODEX_JUDGE_EFFORT }}
         run: python scripts/main.py
+      - if: always()
+        uses: Lascade-Co/actions/actions/seal-upload@seal-v1
+
+  publish-index:
+    # Writes the dashboard-wide index ({R2_DATA_PREFIX}/index.json): one row per
+    # app with an "unread" badge count, so the combined (WhatsApp-web) dashboard
+    # loads its left rail in a single fetch and lazy-loads each app's reviews on
+    # click. ONE job, AFTER every per-app sync job, so there is a single writer
+    # and no concurrent-write race — it just reads each app's already-published
+    # {appcode}.json back from R2 and summarises them. Writes nothing to git.
+    name: Publish dashboard index
+    needs: [set-matrix, sync]
+    if: ${{ always() && needs.set-matrix.result == 'success' }}
+    runs-on: ubuntu-latest
+    # Reads R2 secrets, so (per the sealed-workflow policy) it must run in an
+    # allowed environment.
+    environment: production
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    concurrency:
+      group: publish-index
+      cancel-in-progress: false
+    steps:
+      - name: Seal job output
+        uses: Lascade-Co/actions/actions/seal@seal-v1
+      - name: Checkout Repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Setup Python
+        uses: actions/setup-python@42375524e23c412d93fb67b49958b491fce71c38
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install Dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+      - name: Build and upload the dashboard index
+        env:
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          R2_DATA_PREFIX: ${{ secrets.R2_DATA_PREFIX }}
+        run: python scripts/publish_index.py
       - if: always()
         uses: Lascade-Co/actions/actions/seal-upload@seal-v1
 
   consolidate-corpus:
     # The ONLY writer of the RAG corpus (the LanceDB table on R2). One job for the
-    # whole run, AFTER every per-app matrix job: the matrix jobs only READ the
-    # corpus (retrieval), while replies drop append-only pending files on R2.
-    # This job embeds those pending files and upserts them into the table, so a
-    # single writer touches the shared table and there is no concurrent-write
-    # race (see automation.md). The concurrency group serializes two overlapping
-    # sync runs' consolidations. It writes nothing to git — only R2.
+    # whole run, FIRST — BEFORE every per-app matrix sync job (sync `needs` it):
+    # it embeds the pending human-reply files accumulated since the last run and
+    # upserts them into the table, so this run's retrieval already sees them (no
+    # one-run lag). The matrix sync jobs only READ the corpus, so a single writer
+    # ever touches the shared table and there is no concurrent-write race (see
+    # review.md). The concurrency group serializes two overlapping runs'
+    # consolidations. It writes nothing to git — only R2.
     name: Consolidate RAG corpus
-    needs: [set-matrix, sync]
-    if: ${{ always() && needs.set-matrix.result == 'success' }}
+    needs: set-matrix
     runs-on: ubuntu-latest
     # Reads R2 secrets, so (per the sealed-workflow policy) it must run in an
     # allowed environment.
@@ -232,6 +295,8 @@ jobs:
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          # Needed to publish the public corpus.json snapshot for the viewer page.
+          R2_DATA_PREFIX: ${{ secrets.R2_DATA_PREFIX }}
         run: python scripts/consolidate_corpus.py
       - if: always()
         uses: Lascade-Co/actions/actions/seal-upload@seal-v1
