@@ -39,6 +39,9 @@ export interface AppSummary {
   appname: string
   // Reviews still needing a human reply (auto-replied ones excluded): the badge.
   pending: number
+  // "active" (synced) or "paused" (kept, not synced). Optional: index files
+  // written before the registry feature won't carry it (default "active").
+  status?: "active" | "paused"
   updated_at?: string | null
 }
 
@@ -47,9 +50,33 @@ export interface IndexPayload {
   apps: AppSummary[]
 }
 
+// One app's full record in the R2 registry (apps.json), as the "Manage apps"
+// page reads it. Mirrors scripts/common/app_registry.py. `features` is a short
+// free-text summary of the app; appcode is immutable.
+export interface AppConfig {
+  appcode: string
+  appname: string
+  infisical_slug: string
+  type: string
+  autoreply: boolean
+  features: string
+  status: "active" | "paused"
+  created_at?: string
+  updated_at?: string
+}
+
+export interface AppsPayload {
+  // The registry stamps updated_at; generated_at is accepted too so this shares
+  // the generic snapshot loader (which labels its log with generated_at).
+  updated_at?: string
+  generated_at?: string
+  apps: AppConfig[]
+}
+
 // One row of the RAG corpus (a past review→reply example), as shown on the
-// "View corpus" page. Mirrors scripts/common/corpus.py SNAPSHOT_COLUMNS,
-// including the 1024-float embedding vector (the viewer has an inspector for it).
+// "View corpus" page. Mirrors scripts/common/corpus.py SNAPSHOT_COLUMNS. The
+// embedding vector is not included — the viewer doesn't show it (it lives in the
+// LanceDB table, which is what retrieval queries).
 export interface CorpusRow {
   key: string
   app: string
@@ -60,9 +87,6 @@ export interface CorpusRow {
   review: string
   reply: string
   created_at: string
-  model?: string
-  // The embedding (BGE-M3, 1024-dim). Optional: older snapshots may omit it.
-  vector?: number[]
 }
 
 export interface CorpusPayload {

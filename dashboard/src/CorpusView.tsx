@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react"
-import { ArrowLeft, Copy, Database, PencilLine, Search, Trash2 } from "lucide-react"
+import { ArrowLeft, Database, PencilLine, Search, Trash2 } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Textarea } from "@/components/ui/textarea"
@@ -60,10 +60,6 @@ export default function CorpusView({ onBack }: { onBack: () => void }) {
   // Delete confirmation state.
   const [deleting, setDeleting] = useState<CorpusRow | null>(null)
   const [deletingBusy, setDeletingBusy] = useState(false)
-
-  // Vector inspector (the full embedding is large; show it on demand).
-  const [vectorRow, setVectorRow] = useState<CorpusRow | null>(null)
-  const [copied, setCopied] = useState(false)
 
   // Token gate: a write with no/expired token opens the dialog, then re-runs.
   const [tokenOpen, setTokenOpen] = useState(false)
@@ -134,17 +130,12 @@ export default function CorpusView({ onBack }: { onBack: () => void }) {
         created_at: editing.created_at,  // keep the original date; an edit must not reset it to now
       })
       // Optimistic: the workflow re-publishes corpus.json in ~1 min; show it now.
-      // Drop vector/model — the edit re-embeds server-side, so the old embedding
-      // no longer matches the new text; clearing it stops the inspector from
-      // showing a stale vector until the fresh snapshot reloads.
       setData((prev) =>
         prev
           ? {
               ...prev,
               rows: prev.rows.map((r) =>
-                r.key === key
-                  ? { ...r, review, reply, rating: editRating, vector: undefined, model: undefined }
-                  : r,
+                r.key === key ? { ...r, review, reply, rating: editRating } : r,
               ),
             }
           : prev,
@@ -261,12 +252,12 @@ export default function CorpusView({ onBack }: { onBack: () => void }) {
               <thead className="sticky top-0 bg-slate-50 text-left text-xs font-semibold uppercase tracking-wide text-slate-500">
                 <tr>
                   <th className="px-3 py-2.5">App</th>
+                  <th className="px-3 py-2.5">Type</th>
                   <th className="px-3 py-2.5">Store</th>
                   <th className="px-3 py-2.5">Rating</th>
                   <th className="px-3 py-2.5">Lang</th>
                   <th className="px-3 py-2.5">Review</th>
                   <th className="px-3 py-2.5">Reply</th>
-                  <th className="px-3 py-2.5 whitespace-nowrap">Vector</th>
                   <th className="px-3 py-2.5 whitespace-nowrap">Added</th>
                   <th className="px-3 py-2.5 text-right">Actions</th>
                 </tr>
@@ -275,6 +266,7 @@ export default function CorpusView({ onBack }: { onBack: () => void }) {
                 {filtered.map((row: CorpusRow) => (
                   <tr key={row.key} className="align-top hover:bg-slate-50">
                     <td className="px-3 py-2.5 font-mono text-xs text-slate-600">{row.app}</td>
+                    <td className="px-3 py-2.5 whitespace-nowrap text-xs text-slate-500">{row.type || "—"}</td>
                     <td className="px-3 py-2.5 whitespace-nowrap text-xs text-slate-500">
                       {STORE_LABEL[row.store] ?? row.store}
                     </td>
@@ -285,23 +277,6 @@ export default function CorpusView({ onBack }: { onBack: () => void }) {
                     </td>
                     <td className="max-w-xs px-3 py-2.5 text-slate-700">
                       <p className="line-clamp-4 whitespace-pre-wrap">{row.reply}</p>
-                    </td>
-                    <td className="px-3 py-2.5 whitespace-nowrap">
-                      {row.vector && row.vector.length > 0 ? (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setCopied(false)
-                            setVectorRow(row)
-                          }}
-                          className="rounded bg-indigo-50 px-2 py-1 font-mono text-[11px] font-semibold text-indigo-600 hover:bg-indigo-100"
-                          title="Inspect the embedding vector"
-                        >
-                          {row.vector.length}d ▸
-                        </button>
-                      ) : (
-                        <span className="text-xs text-slate-300">—</span>
-                      )}
                     </td>
                     <td className="px-3 py-2.5 whitespace-nowrap text-xs text-slate-400">{formatDate(row.created_at)}</td>
                     <td className="px-3 py-2.5">
@@ -411,40 +386,6 @@ export default function CorpusView({ onBack }: { onBack: () => void }) {
               onClick={() => void confirmDelete()}
             >
               {deletingBusy ? "Deleting…" : "Delete"}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
-
-      {/* Vector inspector */}
-      <Dialog open={vectorRow !== null} onOpenChange={(open) => !open && setVectorRow(null)}>
-        <DialogContent className="sm:max-w-lg border-slate-200 bg-white text-slate-900 shadow-xl">
-          <DialogHeader>
-            <DialogTitle>Embedding vector</DialogTitle>
-            <DialogDescription>
-              {vectorRow
-                ? `${vectorRow.model || "embedding"} · ${vectorRow.vector?.length ?? 0} dimensions · key ${vectorRow.key}`
-                : ""}
-            </DialogDescription>
-          </DialogHeader>
-          <pre className="max-h-72 overflow-auto rounded-md bg-slate-900 p-3 font-mono text-xs leading-relaxed text-slate-100">
-            {vectorRow?.vector ? `[${vectorRow.vector.join(", ")}]` : ""}
-          </pre>
-          <DialogFooter>
-            <Button
-              variant="outline"
-              className="inline-flex items-center gap-1.5"
-              onClick={() => {
-                if (vectorRow?.vector) {
-                  void navigator.clipboard?.writeText(JSON.stringify(vectorRow.vector))
-                  setCopied(true)
-                }
-              }}
-            >
-              <Copy className="size-4" /> {copied ? "Copied" : "Copy JSON"}
-            </Button>
-            <Button className="bg-indigo-600 text-white hover:bg-indigo-700" onClick={() => setVectorRow(null)}>
-              Close
             </Button>
           </DialogFooter>
         </DialogContent>

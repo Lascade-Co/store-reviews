@@ -3,12 +3,16 @@ import { createRoot } from 'react-dom/client'
 import './index.css'
 import App from './App.tsx'
 import CorpusView from './CorpusView.tsx'
+import AppsManager from './AppsManager.tsx'
 import { Toaster } from './components/ui/toast'
 
-type View = "reviews" | "corpus"
+type View = "reviews" | "corpus" | "apps"
 
 function currentView(): View {
-  return new URLSearchParams(window.location.search).get("view") === "corpus" ? "corpus" : "reviews"
+  const view = new URLSearchParams(window.location.search).get("view")
+  if (view === "corpus") return "corpus"
+  if (view === "apps") return "apps"
+  return "reviews"
 }
 
 /** Tiny URL-driven router: the reviews dashboard, or the corpus viewer at
@@ -27,10 +31,10 @@ function Root() {
     return () => window.removeEventListener("popstate", onPop)
   }, [])
 
-  const goCorpus = () => {
-    window.history.pushState({}, "", "?view=corpus")
+  const goView = (target: "corpus" | "apps") => {
+    window.history.pushState({}, "", `?view=${target}`)
     cameFromReviews.current = true
-    setView("corpus")
+    setView(target)
   }
   const goBack = () => {
     if (cameFromReviews.current) {
@@ -38,9 +42,12 @@ function Root() {
       cameFromReviews.current = false
       window.history.back()
     } else {
-      // Deep-linked straight to ?view=corpus: history.back() could leave the site,
-      // so navigate to the reviews root in place instead.
-      window.history.pushState({}, "", window.location.pathname)
+      // Deep-linked straight to ?view=…: history.back() could leave the site, so
+      // navigate to the reviews view in place instead. Drop only ?view= and keep
+      // any ?app= so a deep link like ?app=foo&view=corpus returns to foo.
+      const url = new URL(window.location.href)
+      url.searchParams.delete("view")
+      window.history.pushState({}, "", url.pathname + url.search)
       setView("reviews")
     }
   }
@@ -53,10 +60,11 @@ function Root() {
       {/* One Toaster for the whole app: App stays mounted (hidden) under the
           corpus view, so a per-view Toaster would portal duplicate toasts. */}
       <Toaster />
-      <div style={{ display: view === "corpus" ? "none" : "contents" }}>
-        <App onViewCorpus={goCorpus} />
+      <div style={{ display: view === "reviews" ? "contents" : "none" }}>
+        <App onViewCorpus={() => goView("corpus")} onManageApps={() => goView("apps")} />
       </div>
       {view === "corpus" && <CorpusView onBack={goBack} />}
+      {view === "apps" && <AppsManager onBack={goBack} />}
     </>
   )
 }

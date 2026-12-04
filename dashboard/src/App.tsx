@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react"
-import { Send, Sparkles, PencilLine, Check, RotateCcw, X, Database, Eye } from "lucide-react"
+import { Send, Sparkles, PencilLine, Check, RotateCcw, X, Database, Eye, Plus } from "lucide-react"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import {
@@ -152,7 +152,13 @@ function PlatformLabel({ platform }: { platform: Review["platform"] }) {
   )
 }
 
-export default function App({ onViewCorpus }: { onViewCorpus: () => void }) {
+export default function App({
+  onViewCorpus,
+  onManageApps,
+}: {
+  onViewCorpus: () => void
+  onManageApps: () => void
+}) {
   const initialApp = useMemo(appCodeFromUrl, [])
 
   // --- Dashboard-wide index (the left rail) ---
@@ -440,6 +446,12 @@ export default function App({ onViewCorpus }: { onViewCorpus: () => void }) {
 
 
   const reviews = payload?.reviews ?? []
+  // Replies dispatched this session for the SELECTED app that state hasn't
+  // confirmed yet (reconcile lags ~90s). The rail badge is subtracted by this so
+  // it drops the instant you reply, instead of staying stale until the refetch.
+  const optimisticallyReplied = reviews.filter(
+    (review) => !review.auto_replied && dispatched.has(reviewKey(review)),
+  ).length
   const sendableCount = reviews.filter(
     (review) =>
       (drafts[reviewKey(review)] ?? "").trim().length > 0 &&
@@ -471,6 +483,11 @@ export default function App({ onViewCorpus }: { onViewCorpus: () => void }) {
           <ul className="space-y-1">
             {apps.map((app) => {
               const isActive = app.appcode === selected
+              // Only the selected app has loaded reviews, so only its badge can be
+              // optimistically decremented; other apps keep their index count.
+              const badge = isActive
+                ? Math.max(app.pending - optimisticallyReplied, 0)
+                : app.pending
               return (
                 <li key={app.appcode}>
                   <button
@@ -492,9 +509,9 @@ export default function App({ onViewCorpus }: { onViewCorpus: () => void }) {
                       <span className="block truncate text-sm font-semibold text-slate-900">{app.appname}</span>
                       <span className="block truncate font-mono text-[10px] text-slate-400">{app.appcode}</span>
                     </span>
-                    {app.pending > 0 && (
+                    {badge > 0 && (
                       <span className="inline-flex h-5 min-w-5 items-center justify-center rounded-full bg-red-500 px-1.5 text-xs font-bold text-white">
-                        {app.pending}
+                        {badge}
                       </span>
                     )}
                   </button>
@@ -503,6 +520,16 @@ export default function App({ onViewCorpus }: { onViewCorpus: () => void }) {
             })}
           </ul>
         </nav>
+        {/* Add / manage the connected apps (opens the registry manager). */}
+        <div className="border-t border-slate-100 p-3">
+          <button
+            type="button"
+            onClick={onManageApps}
+            className="flex w-full items-center justify-center gap-2 rounded-lg border border-dashed border-slate-300 px-3 py-2.5 text-sm font-semibold text-slate-600 transition-colors hover:border-indigo-300 hover:bg-indigo-50 hover:text-indigo-600"
+          >
+            <Plus className="size-4" /> Add app
+          </button>
+        </div>
       </aside>
 
       {/* ---------- Right pane: selected app's reviews ---------- */}

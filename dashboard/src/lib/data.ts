@@ -1,14 +1,12 @@
-import type { CorpusPayload, IndexPayload, ReviewPayload } from "./types"
+import type { AppsPayload, CorpusPayload, IndexPayload, ReviewPayload } from "./types"
 
 // Where the per-app data files live (R2 public base URL incl. the random
 // prefix). This is public information — it ships inside the JS bundle either
 // way — so the production URL is hardcoded as the default; VITE_DATA_BASE_URL
-// can still override it, and dev builds (npm run dev) use the bundled sample
-// data unless overridden.
+// can override it.
 const PROD_DATA_BASE_URL = "https://store-reviews.lascadian.com/fa880a0ed915c24a2a73"
 // Dev default "/r2" is a Vite dev-server proxy to the real R2 domain (see
 // vite.config.ts) — local dev shows REAL data without any CORS involvement.
-// Use VITE_DATA_BASE_URL=/sample-data with ?app=demo for offline sample data.
 const DATA_BASE_URL: string =
   import.meta.env.VITE_DATA_BASE_URL ||
   (import.meta.env.DEV ? "/r2" : PROD_DATA_BASE_URL)
@@ -92,6 +90,22 @@ export function fetchCorpus(): Promise<CorpusPayload | null> {
     (p): p is CorpusPayload => !!p && Array.isArray((p as CorpusPayload).rows),
     (v) => `${v.rows.length} row(s)`,
     "The corpus may be empty or never consolidated.",
+  )
+}
+
+/**
+ * Fetch the app registry (apps.json on R2) — the full editable records for the
+ * "Manage apps" page. Returns null when it doesn't exist yet (404) — e.g. before
+ * the first registry write migrated the repo seed onto R2 — so the caller can
+ * fall back to the rail's index (which always has appcode/appname/status).
+ */
+export function fetchApps(): Promise<AppsPayload | null> {
+  return fetchSnapshot(
+    "apps.json",
+    "apps",
+    (p): p is AppsPayload => !!p && Array.isArray((p as AppsPayload).apps),
+    (v) => `${v.apps.length} app(s)`,
+    "No registry on R2 yet — add an app to create it.",
   )
 }
 

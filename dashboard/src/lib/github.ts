@@ -4,6 +4,8 @@ import type { Platform } from "./types"
 const OWNER = import.meta.env.VITE_GITHUB_OWNER || "Lascade-Co"
 const REPO = import.meta.env.VITE_GITHUB_REPO || "store-reviews"
 const WORKFLOW = import.meta.env.VITE_REPLY_WORKFLOW || "reply-review.yml"
+// The app-registry workflow (add / edit / pause / purge apps on R2).
+const REGISTRY_WORKFLOW = import.meta.env.VITE_REGISTRY_WORKFLOW || "app-registry.yml"
 const REF = import.meta.env.VITE_REPLY_REF || "main"
 
 const TOKEN_KEY = "gh_dispatch_token"
@@ -94,13 +96,17 @@ export interface ReplyItem {
  * GitHub returns 204 on success — the workflow then sends the reply(ies) to the
  * store and rebuilds the app's data file.
  */
-async function dispatchWorkflow(inputs: Record<string, string>, label: string): Promise<void> {
+async function dispatchWorkflow(
+  inputs: Record<string, string>,
+  label: string,
+  workflow: string = WORKFLOW,
+): Promise<void> {
   const token = getToken()
   if (!token) throw new AuthError("No access token saved")
 
-  console.info(`[dispatch] dispatching ${WORKFLOW}@${REF} on ${OWNER}/${REPO} (${label})`)
+  console.info(`[dispatch] dispatching ${workflow}@${REF} on ${OWNER}/${REPO} (${label})`)
   const res = await fetch(
-    `https://api.github.com/repos/${OWNER}/${REPO}/actions/workflows/${WORKFLOW}/dispatches`,
+    `https://api.github.com/repos/${OWNER}/${REPO}/actions/workflows/${workflow}/dispatches`,
     {
       method: "POST",
       headers: {
@@ -114,7 +120,7 @@ async function dispatchWorkflow(inputs: Record<string, string>, label: string): 
 
   if (res.status === 204) {
     console.info("[dispatch] dispatch accepted (204) — watch the run at " +
-      `https://github.com/${OWNER}/${REPO}/actions/workflows/${WORKFLOW}`)
+      `https://github.com/${OWNER}/${REPO}/actions/workflows/${workflow}`)
     return
   }
   const detail = await res.text().catch(() => "")
@@ -125,7 +131,7 @@ async function dispatchWorkflow(inputs: Record<string, string>, label: string): 
     throw new AuthError("Access token was rejected — please enter a valid token")
   }
   if (res.status === 404) {
-    console.error(`[dispatch] 404 — GitHub can't see ${WORKFLOW} on branch '${REF}' of ${OWNER}/${REPO}. Causes: reply workflow not merged to the default branch yet, OR the token's repository access doesn't include this repo (fine-grained tokens get 404, not 403, for repos they can't see).`)
+    console.error(`[dispatch] 404 — GitHub can't see ${workflow} on branch '${REF}' of ${OWNER}/${REPO}. Causes: the workflow not merged to the default branch yet, OR the token's repository access doesn't include this repo (fine-grained tokens get 404, not 403, for repos they can't see).`)
   }
   if (res.status === 422) {
     console.error("[dispatch] 422 — the workflow rejected the inputs (name mismatch or missing input). Compare the dispatched inputs with reply-review.yml's inputs.")
@@ -215,5 +221,49 @@ export function dispatchCorpusDelete(app_code: string, key: string): Promise<voi
   return dispatchWorkflow(
     { action: "delete", app_code, key },
     `delete corpus row ${key}`,
+  )
+}
+
+// ---------------------------------------------------------------------------
+// App registry (add / edit / pause / purge apps on R2 via app-registry.yml)
+// ---------------------------------------------------------------------------
+
+// The editable app fields the "Add app" / "Manage apps" forms collect. The
+// server validates and normalizes these (appcode is immutable once created);
+// `features` is a short free-text summary of the app.
+export interface AppInput {
+  appcode: string
+  appname: string
+  infisical_slug: string
+  type: string
+  autoreply: boolean
+  features: string
+}
+
+/** Add a new app or edit an existing one (action=upsert). */
+export function dispatchAppUpsert(app: AppInput): Promise<void> {
+  return dispatchWorkflow(
+    { action: "upsert", app_code: app.appcode, payload: JSON.stringify(app) },
+    `upsert app ${app.appcode}`,
+    REGISTRY_WORKFLOW,
+  )
+}
+
+/** Pause (stop syncing) or re-activate an app (action=pause|activate). */
+export function dispatchAppStatus(app_code: string, status: "active" | "paused"): Promise<void> {
+  return dispatchWorkflow(
+    { action: status === "paused" ? "pause" : "activate", app_code },
+    `${status} app ${app_code}`,
+    REGISTRY_WORKFLOW,
+  )
+}
+
+/** Remove an app from the registry + delete its R2 data (action=delete). The
+ * RAG corpus (vector DB) is left untouched. */
+export function dispatchAppDelete(app_code: string): Promise<void> {
+  return dispatchWorkflow(
+    { action: "delete", app_code },
+    `delete app ${app_code}`,
+    REGISTRY_WORKFLOW,
   )
 }

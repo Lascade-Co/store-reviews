@@ -1,7 +1,0 @@
-{
-  "generated_at": "2026-11-30T06:00:00.000Z",
-  "apps": [
-    { "appcode": "demo", "appname": "Demo App", "pending": 2, "updated_at": "2026-11-30T06:00:00.000Z" },
-    { "appcode": "demo2", "appname": "Second App", "pending": 0, "updated_at": "2026-11-30T06:00:00.000Z" }
-  ]
-}
