@@ -140,25 +140,21 @@ class R2StateTests(unittest.TestCase):
         # and the in-memory dict was updated to the merged result
         self.assertEqual(set(mine["reviews"]), {"mine", "theirs"})
 
-    def test_missing_object_on_conditional_put_is_retried_and_recreated(self):
-        # A backend that answers an If-Match PUT against a concurrently-deleted
-        # object with NoSuchKey (not 412) must still re-read and recreate, not fail.
+    def test_missing_object_on_conditional_put_abandons_not_resurrects(self):
+        # If an If-Match PUT fails because the object is gone and the re-read also
+        # finds it missing, the app was deleted mid-run: abandon the save (return,
+        # no raise) rather than recreating it — recreating would resurrect a
+        # deleted app's state.
         key = self.key("appstore")
         state_manager._etags[key] = '"stale"'  # we think it exists; it was deleted
-        real_put = self.r2.put_object
-        calls = {"n": 0}
 
-        def flaky_put(**kwargs):
-            calls["n"] += 1
-            if calls["n"] == 1:
-                raise ClientError({"Error": {"Code": "NoSuchKey"}}, "PutObject")
-            return real_put(**kwargs)
+        def missing_put(**kwargs):
+            raise ClientError({"Error": {"Code": "NoSuchKey"}}, "PutObject")
 
-        with patch.object(self.r2, "put_object", side_effect=flaky_put):
-            save_state("appstore", {"reviews": {"r1": {}}, "posted_ids": ["r1"]})
+        with patch.object(self.r2, "put_object", side_effect=missing_put):
+            save_state("appstore", {"reviews": {"r1": {}}, "posted_ids": ["r1"]})  # returns, no raise
 
-        self.assertIn(key, self.r2.objects)  # recreated instead of raising
-        self.assertEqual(set(self.r2.load(key)["reviews"]), {"r1"})
+        self.assertNotIn(key, self.r2.objects)  # NOT recreated — the deletion stands
 
     def test_prune_and_save_skips_pristine_state(self):
         prune_and_save("appstore", {"reviews": {}, "posted_ids": []})

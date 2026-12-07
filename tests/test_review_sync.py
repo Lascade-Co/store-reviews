@@ -42,8 +42,21 @@ class AutoReplyTests(unittest.TestCase):
 
         # suggestion is the reply string (gate passed) or None (gate closed).
         suggestions = {"r1": suggestion} if suggestion is not None else {}
-        # Default vetter approves every draft unchanged; override via `approved`.
-        vetter = (lambda drafts: dict(drafts)) if approved is None else (lambda drafts: dict(approved))
+
+        # The vetter returns per-id OUTCOMES: {id: {approved, reply, attempts, reason}}.
+        # `approved` is None (approve all unchanged), {} (hold all), or {id: revised}.
+        def _outcomes(drafts):
+            out = {}
+            for rid, txt in drafts.items():
+                if approved is None:
+                    out[rid] = {"approved": True, "reply": txt, "attempts": 1, "reason": ""}
+                elif rid in approved:
+                    out[rid] = {"approved": True, "reply": approved[rid], "attempts": 2, "reason": ""}
+                else:
+                    out[rid] = {"approved": False, "reply": None, "attempts": 3, "reason": "held by the reviewer"}
+            return out
+
+        vetter = _outcomes
         with patch("common.review_sync.save_state"):
             entries = collect_new_reviews(
                 "playstore", reviews, state, initial_sync=False,
@@ -113,7 +126,7 @@ class AutoReplyTests(unittest.TestCase):
 
     def test_not_sent_when_vetter_holds_the_draft(self):
         # The gate produced a draft, but the vetter approved nothing -> no send;
-        # the draft is still shown on the dashboard for a human.
+        # the draft is still shown on the dashboard for a human, with a held note.
         sender = Mock()
         entries, _ = self._collect(
             suggestion="Thanks!", rating=5, auto_enabled=True, reply_sender=sender, approved={},
@@ -121,6 +134,18 @@ class AutoReplyTests(unittest.TestCase):
         sender.assert_not_called()
         self.assertFalse(entries[0]["auto_replied"])
         self.assertEqual(entries[0]["suggested_reply"], "Thanks!")
+        # The dashboard entry explains the hold (outcome + attempts + reason).
+        self.assertEqual(entries[0]["vet_outcome"], "held")
+        self.assertEqual(entries[0]["vet_attempts"], 3)
+        self.assertIn("held", entries[0]["vet_reason"])
+
+    def test_auto_sent_entry_carries_vet_attempts(self):
+        entries, _ = self._collect(
+            suggestion="Thanks!", rating=5, auto_enabled=True, reply_sender=Mock(),
+        )
+        self.assertTrue(entries[0]["auto_replied"])
+        self.assertEqual(entries[0]["vet_outcome"], "auto_sent")
+        self.assertEqual(entries[0]["vet_attempts"], 1)
 
     def test_vetter_revision_is_the_text_actually_sent(self):
         # When the vetting loop regenerates, the REVISED reply is sent/recorded,
@@ -149,7 +174,10 @@ class AutoReplyTests(unittest.TestCase):
                 reply_sent_key="google_reply_sent", stop_at_boundary=False,
                 suggestion_generator=lambda new: suggestions,
                 reply_sender=reply_sender, auto_reply_enabled=auto_enabled,
-                autosend_vetter=lambda drafts: dict(drafts),
+                autosend_vetter=lambda drafts: {
+                    rid: {"approved": True, "reply": txt, "attempts": 1, "reason": ""}
+                    for rid, txt in drafts.items()
+                },
             )
         return save.call_count
 

@@ -118,7 +118,7 @@ def collect_new_reviews(
     # Auto-send gate: only the vetter-approved (judge-passed, possibly revised)
     # replies may be sent unattended. No vetter, auto-reply off, or no drafts =>
     # nothing auto-sends and every review keeps its dashboard draft.
-    approved = (
+    vet_results = (
         autosend_vetter(suggestions)
         if (auto_reply_enabled and autosend_vetter and reply_sender is not None and suggestions)
         else {}
@@ -133,14 +133,19 @@ def collect_new_reviews(
 
             # Auto-send only the vetter-approved (and possibly revised) reply.
             # The RAG gate selects candidates; the vetting loop confirms each is
-            # safe to send unedited. A send failure leaves the review pending.
+            # safe to send unedited and reports how it decided. A send failure
+            # leaves the review pending.
+            vet = vet_results.get(review_id)
             auto_sent = False
-            sent_text = approved.get(review_id)
+            sent_text = vet["reply"] if (vet and vet.get("approved")) else None
             if sent_text and reply_sender is not None:
                 try:
                     reply_sender(review_id, sent_text)
                     auto_sent = True
-                    LOG.info("Auto-replied to %s review %s", provider, review_id)
+                    LOG.info(
+                        "Auto-replied to %s review %s (approved on vetting attempt %d)",
+                        provider, review_id, vet.get("attempts", 1),
+                    )
                 except Exception:
                     LOG.warning(
                         "Auto-reply failed for %s review %s; leaving it pending for manual reply",
@@ -171,6 +176,21 @@ def collect_new_reviews(
                 # re-collected un-replied review next run is harmless and idempotent —
                 # so we avoid a network state PUT on every review.
                 save_state(provider, state)
+            # Surface the auto-send vetting outcome on the dashboard entry so a
+            # human can see WHY a review was auto-replied or held (attempt count +
+            # a reason). Absent when no vetting ran (draft-only app or gate closed).
+            if vet is not None:
+                entry["vet_attempts"] = vet.get("attempts", 0)
+                if auto_sent:
+                    entry["vet_outcome"] = "auto_sent"
+                elif vet.get("approved"):
+                    entry["vet_outcome"] = "send_failed"
+                    entry["vet_reason"] = (
+                        "the reply was approved but could not be sent to the store — please send it manually"
+                    )
+                else:
+                    entry["vet_outcome"] = "held"
+                    entry["vet_reason"] = vet.get("reason") or "the automated reviewer did not approve the reply"
             entries.append(entry)
         state["last_review_id"] = review_id_getter(reviews[0])
         save_state(provider, state)

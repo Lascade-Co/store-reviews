@@ -1,13 +1,14 @@
 name: Review Sync (Central)
 run-name: "review-sync · ${{ inputs.app_code || 'all apps' }}"
 
-# Central scheduled sync. One cron here fans out over apps.json and runs every
-# app in parallel (one matrix job each) — no per-app trigger repos, no dispatch
-# token. Add an app by adding its object to apps.json (appname, appcode,
-# infisical_slug). appcode names the R2 file, dashboard URL and state folder;
-# infisical_slug fetches the app's secrets; appname is the display name.
+# Central scheduled sync. One cron here fans out over the R2 app registry
+# (apps.json on R2, managed from the dashboard via app-registry.yml) and runs
+# every ACTIVE app in parallel (one matrix job each) — no per-app trigger repos.
+# appcode names the R2 file, dashboard URL and state folder; infisical_slug
+# fetches the app's secrets; appname is the display name. Add/edit/pause apps
+# from the dashboard (the repo apps.json is only the initial seed/fallback).
 # Manual run: use "Run workflow" and optionally set app_code to sync a single
-# app; leave it empty to sync every app in apps.json.
+# app; leave it empty to sync every active app.
 
 on:
   workflow_dispatch:
@@ -29,6 +30,10 @@ jobs:
   set-matrix:
     name: Resolve app list
     runs-on: ubuntu-latest
+    # The app list is the R2 registry (apps.json) now, not the repo file, so it
+    # can be managed from the dashboard. Reading it needs the R2 secrets and (per
+    # the sealed-workflow policy) an allowed environment.
+    environment: production
     outputs:
       apps: ${{ steps.load.outputs.apps }}
     steps:
@@ -36,23 +41,25 @@ jobs:
         uses: Lascade-Co/actions/actions/seal@seal-v1
       - name: Checkout Repository
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-      - name: Build matrix from apps.json (or the single manual appcode)
+      - name: Setup Python
+        uses: actions/setup-python@42375524e23c412d93fb67b49958b491fce71c38
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install Dependencies
+        # Only the R2 client is needed to read the registry — keep it lean.
+        run: python -m pip install --upgrade pip boto3 requests
+      - name: Resolve the matrix from the R2 app registry
         id: load
         env:
+          # Empty -> every ACTIVE app; set -> just that app (active or paused).
           MANUAL_APP_CODE: ${{ inputs.app_code }}
-        run: |
-          set -euo pipefail
-          if [ -n "${MANUAL_APP_CODE}" ]; then
-            apps="$(jq -c --arg c "${MANUAL_APP_CODE}" '[.apps[] | select(.appcode == $c)]' apps.json)"
-            if [ "${apps}" = "[]" ]; then
-              echo "No app in apps.json has appcode '${MANUAL_APP_CODE}'." >&2
-              exit 1
-            fi
-          else
-            apps="$(jq -c '.apps' apps.json)"
-          fi
-          echo "Resolved apps: ${apps}"
-          echo "apps=${apps}" >> "$GITHUB_OUTPUT"
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          R2_DATA_PREFIX: ${{ secrets.R2_DATA_PREFIX }}
+        run: python scripts/resolve_matrix.py
       - if: always()
         uses: Lascade-Co/actions/actions/seal-upload@seal-v1
 
@@ -79,7 +86,11 @@ jobs:
         app: ${{ fromJson(needs.set-matrix.outputs.apps) }}
     runs-on: ubuntu-latest
     environment: production
-    timeout-minutes: 15
+    # Generous ceiling: a single app may run reply generation plus the auto-send
+    # vetting loop (judge + up to two regenerations) — several sequential Codex
+    # calls. 30 min keeps a slow-Codex run from being killed mid-reply; the matrix
+    # fans apps out in parallel (max-parallel: 5) so wall-clock stays low.
+    timeout-minutes: 30
     permissions:
       contents: read
     # Per-app group, shared with reply-review.yml, so a sync and a reply for
@@ -145,8 +156,7 @@ jobs:
         # matrix.app.infisical_slug IS the Infisical project slug. export-type
         # env injects each key as a masked env var for the following steps. A
         # platform whose keys are absent from /reviews is skipped by that
-        # provider's guard. SLACK_BOT_TOKEN is optional per-app: a non-empty
-        # value here overrides the shared default bot provided by the sync step.
+        # provider's guard.
         uses: Infisical/secrets-action@v1.0.15
         with:
           method: universal
@@ -166,31 +176,28 @@ jobs:
           APP_CODE: ${{ matrix.app.appcode }}
           APP_NAME: ${{ matrix.app.appname }}
           APP_INFISICAL_SLUG: ${{ matrix.app.infisical_slug }}
-          # App category (flight/car/hotel): the RAG retrieval filter, and stored
-          # with each corpus row. Empty is tolerated (retrieval just widens).
+          # App category (flight/car/hotel or any free-form type): the RAG
+          # retrieval filter, and stored with each corpus row. Empty is tolerated
+          # (retrieval just widens).
           APP_TYPE: ${{ matrix.app.type }}
+          # The app's free-text description (registry "features"): the "About this
+          # app" block in the reply-generation and judge prompts. Empty = omitted.
+          APP_FEATURES: ${{ matrix.app.features }}
           # Where fastembed caches model weights (see the Cache step above).
           FASTEMBED_CACHE_PATH: ${{ github.workspace }}/.fastembed_cache
           # Per-app opt-in (apps.json "autoreply"). When true, the sync auto-sends
           # any reply the RAG gate produced (>= K similar human replies).
           # Empty/false = draft-only (shown on the dashboard for a manual send).
           APP_AUTO_REPLY: ${{ matrix.app.autoreply }}
-          # One internal bot serves every app by default, so its token lives
-          # once on this repo. An app can still override it by putting its own
-          # SLACK_BOT_TOKEN in its Infisical /reviews folder: the code prefers
-          # a non-empty Infisical SLACK_BOT_TOKEN and falls back to this
-          # default otherwise. In web mode Slack is notify-only (one message
-          # per run linking to the dashboard).
-          SLACK_BOT_TOKEN_DEFAULT: ${{ secrets.SLACK_BOT_TOKEN }}
-          # Cloudflare R2 (dashboard data file). All central-repo secrets;
-          # R2_DATA_PREFIX is the unguessable path segment, SITE_BASE_URL is
-          # the deployed dashboard used in the Slack notification link.
+          # Cloudflare R2 (dashboard data file + this app's per-run summary at
+          # runs/<appcode>.json). All central-repo secrets; R2_DATA_PREFIX is the
+          # unguessable path segment. No Slack here: each app only records its
+          # run counts; the publish-index job sums them into one combined message.
           R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           R2_BUCKET: ${{ secrets.R2_BUCKET }}
           R2_DATA_PREFIX: ${{ secrets.R2_DATA_PREFIX }}
-          SITE_BASE_URL: ${{ secrets.SITE_BASE_URL }}
           # Codex model + reasoning effort per role. Empty => ai_reply.py defaults
           # (generation gpt-6.2-sol/medium, judge gpt-6.2-astra/medium). Set these
           # as repo/org Actions variables to override without a code change. These
@@ -209,7 +216,9 @@ jobs:
     # loads its left rail in a single fetch and lazy-loads each app's reviews on
     # click. ONE job, AFTER every per-app sync job, so there is a single writer
     # and no concurrent-write race — it just reads each app's already-published
-    # {appcode}.json back from R2 and summarises them. Writes nothing to git.
+    # {appcode}.json back from R2 and summarises them. It ALSO posts the run's one
+    # combined Slack message by summing each app's per-run summary. Writes nothing
+    # to git.
     name: Publish dashboard index
     needs: [set-matrix, sync]
     if: ${{ always() && needs.set-matrix.result == 'success' }}
@@ -244,6 +253,13 @@ jobs:
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           R2_BUCKET: ${{ secrets.R2_BUCKET }}
           R2_DATA_PREFIX: ${{ secrets.R2_DATA_PREFIX }}
+          # Central Slack bot + channel for the one combined run message (the
+          # unified dashboard is not per-app, so the message is not either).
+          # SITE_BASE_URL is the deployed dashboard linked in the message.
+          # GITHUB_RUN_ID (auto-provided) gates which app summaries this run owns.
+          SLACK_BOT_TOKEN_DEFAULT: ${{ secrets.SLACK_BOT_TOKEN }}
+          SLACK_CHANNEL_ID: ${{ secrets.SLACK_CHANNEL_ID }}
+          SITE_BASE_URL: ${{ secrets.SITE_BASE_URL }}
         run: python scripts/publish_index.py
       - if: always()
         uses: Lascade-Co/actions/actions/seal-upload@seal-v1

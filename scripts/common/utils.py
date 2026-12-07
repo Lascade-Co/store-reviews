@@ -13,6 +13,26 @@ def env_flag(name: str) -> bool:
     return os.environ.get(name, "").strip().lower() in {"true", "1", "yes", "on"}
 
 
+def write_github_output(pairs: dict) -> None:
+    """Append ``key=value`` lines to the GitHub Actions step-output file.
+
+    A no-op when ``GITHUB_OUTPUT`` is unset (a local run), so the same scripts
+    work in and out of CI. Values must be single-line — JSON is fine, it has no
+    raw newlines.
+    """
+    path = os.environ.get("GITHUB_OUTPUT")
+    if not path:
+        return
+    with open(path, "a", encoding="utf-8") as handle:
+        for key, value in pairs.items():
+            text = str(value)
+            # A newline here would inject an extra output line (output spoofing),
+            # so refuse it — callers must use the multiline/heredoc form instead.
+            if "\n" in text or "\r" in text:
+                raise ValueError(f"GITHUB_OUTPUT value for {key!r} must not contain a newline")
+            handle.write(f"{key}={text}\n")
+
+
 def request_with_retries(method: str, url: str, **kwargs) -> requests.Response:
     """Retry safe transient failures without blindly replaying ambiguous writes."""
     retries = kwargs.pop("retries", 3)

@@ -29,11 +29,11 @@ LOG = logging.getLogger(__name__)
 TABLE_NAME = "replies"
 
 # The dashboard "View corpus" page reads ONE public snapshot file (like the app
-# index). These are the columns it shows, INCLUDING the 1024-float ``vector`` (the
-# viewer lets you inspect/copy it). Keeping the vector bloats the file ~10KB/row,
-# acceptable for the current small corpus; drop it here if the corpus grows large.
+# index). These are the columns it shows — the embedding ``vector`` is NOT
+# included: the viewer doesn't display it and it bloats the file ~10KB/row (the
+# vectors live in the LanceDB table, which is what retrieval queries).
 SNAPSHOT_FILENAME = "corpus.json"
-_SNAPSHOT_COLUMNS = ["key", "app", "type", "store", "rating", "lang", "review", "reply", "created_at", "model", "vector"]
+_SNAPSHOT_COLUMNS = ["key", "app", "type", "store", "rating", "lang", "review", "reply", "created_at"]
 
 # SQL filters for the three rating bands (see rating_band). Kept as rating ranges
 # so the table needs no extra band column.
@@ -205,8 +205,8 @@ def upsert(row: dict) -> None:
 
 
 def export_rows() -> list[dict]:
-    """Every corpus row (``_SNAPSHOT_COLUMNS``, including the ``vector``) for the
-    dashboard viewer. Empty when the table does not exist yet.
+    """Every corpus row (``_SNAPSHOT_COLUMNS``) for the dashboard viewer. Empty
+    when the table does not exist yet. The embedding vector is not exported.
     """
     table = _get_table()
     if table is None:

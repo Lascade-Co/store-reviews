@@ -1,7 +1,8 @@
 # User Flow — store-reviews
 
-Flow diagrams of the whole system. Three views: the automated review→reply
-lifecycle, the human operator's dashboard, and the corpus learning loop.
+Flow diagrams of the whole system. Four views: the automated review→reply
+lifecycle, the human operator's dashboard, the corpus learning loop, and the
+app registry (add/manage apps from the dashboard).
 
 ---
 
@@ -9,7 +10,7 @@ lifecycle, the human operator's dashboard, and the corpus learning loop.
 
 ```mermaid
 flowchart TD
-  CRON["Daily cron 02:00 IST / manual dispatch"] --> SM["set-matrix: read apps.json"]
+  CRON["Daily cron 02:00 IST / manual dispatch"] --> SM["set-matrix: read R2 app registry<br/>(active apps only)"]
   SM -->|"set-matrix fails"| STOP["no run"]
   SM --> CC["consolidate-corpus FIRST:<br/>fold pending human replies into corpus"]
   CC -->|"always() — failure never blocks sync"| F
@@ -42,7 +43,7 @@ flowchart TD
   HOLD --> PUB
   REPLIED --> PUB
   PEND --> PUB
-  PUB["Publish app data to R2"] --> IDX["publish-index: build index.json"] --> SLACK["Slack: N new reviews + dashboard link"]
+  PUB["Publish app data + per-run summary to R2"] --> IDX["publish-index: build index.json + sum run summaries"] --> SLACK["Slack: ONE combined message for all apps (only if new > 0)"]
 ```
 
 ---
@@ -64,7 +65,7 @@ flowchart TD
   HUMAN -->|"yes (is_human)"| PENDW["Write corpus pending file"]
   HUMAN -->|"no (accepted AI draft)"| ENDR["no seed (echo-chamber rule)"]
 
-  ACT -->|"View corpus"| CV["CorpusView from corpus.json<br/>(search / filter / inspect vector)"]
+  ACT -->|"View corpus"| CV["CorpusView from corpus.json<br/>(search / filter by type)"]
   CV --> CACT{"Corpus action?"}
   CACT -->|"Feed examples"| FEED["feed → direct upsert"]
   CACT -->|"Edit row"| EDIT["edit → upsert by key<br/>(keeps original created_at)"]
@@ -100,10 +101,30 @@ flowchart LR
 
 ---
 
+## 4. App registry (add / manage apps from the dashboard)
+
+```mermaid
+flowchart TD
+  ADD["Operator: Add app / Manage apps"] --> TOK2{"GitHub token saved?"}
+  TOK2 -->|no| TD2["TokenDialog → verify → save"] --> DISP
+  TOK2 -->|yes| DISP["Dispatch app-registry workflow"]
+  DISP --> WHICH{"action"}
+  WHICH -->|"upsert"| UP["Validate fields → ETag put apps.json<br/>(appcode immutable; new or edit)"]
+  WHICH -->|"pause / activate"| ST["Flip status (kept, out of / into matrix)"]
+  WHICH -->|"delete"| PG["Remove from registry + delete R2 data<br/>(appcode.json, runs/, state/); corpus kept"]
+  UP --> R2A["apps.json on R2<br/>(source of truth)"]
+  ST --> R2A
+  PG --> R2A
+  R2A --> READERS["Read by: set-matrix (active apps),<br/>publish-index (rail), reply resolve"]
+  NOTE["Store API keys stay in Infisical<br/>(not self-served from the dashboard)"] -.-> UP
+```
+
+---
+
 ## Scenarios & cases covered
 
 - **First run for an app** → baseline only, posts nothing; only reviews arriving *after* connection are shown.
-- **No new reviews** → publish + (no) Slack, state advances.
+- **No new reviews** (any app) → publish + records a zero run summary; the combined Slack message is skipped when the whole run's new total is 0. State advances.
 - **Gate closed** (fewer than 5 similar human replies) → no AI draft, review goes to a human (whose reply later seeds the corpus).
 - **Gate open, `autoreply: false`** → AI draft shown on dashboard for a human.
 - **Gate open, `autoreply: true`** → vetting loop decides:
@@ -111,6 +132,7 @@ flowchart LR
   - judge **FAIL** → regenerate with critique, up to **3** rounds; pass → send, else **held**;
   - judge **PASS but keyword-unsafe** (refund/money/date/promise) → **held**;
   - **judge or Codex outage** → **held** (fail-safe — never sends unsure).
+- **Vetting outcome is shown on the card** → auto-replied shows "passed review on attempt N"; a held review shows an amber "Auto-reply held — \<reason\> (after N attempts)" note above its draft (`vet_outcome`/`vet_attempts`/`vet_reason`).
 - **Auto-send rejected by store** → review stays pending for a manual reply.
 - **Echo-chamber rule** → only **human** replies seed the corpus; AI / auto-sent replies never do.
 - **Operator reply** (single or Send-All batch) → posted to store, each isolated; human-written ones captured as pending.
@@ -119,3 +141,8 @@ flowchart LR
 - **Consolidation ordering** → runs **before** retrieval (no one-run lag) but `always()`-gated, so a corpus failure never blocks the core sync.
 - **Concurrency** → one writer at a time on the LanceDB table (consolidate + feed/edit/clear/delete share the `corpus-consolidate` group); per-app sync vs reply guarded by `review-sync-<appcode>`.
 - **Navigation** → viewing the corpus keeps the reviews app mounted (no lost drafts / duplicate-send); back-navigation never leaves the site.
+- **Add app** (dashboard) → validated server-side, ETag-written to the R2 registry; next sync picks it up. Store keys must already be in Infisical, or the app syncs "not configured" (shows 0 reviews).
+- **Duplicate appcode** → upsert matches by appcode and edits in place; appcode is immutable (rename = new app + delete old).
+- **Pause vs delete** → pause keeps the app + data but drops it from the sync matrix; delete removes it and its R2 data (reviews/state); the corpus (vector DB) is kept (irreversible).
+- **Registry concurrency** → two dashboard edits never clobber: the ETag conditional put re-reads and re-applies the one change on conflict.
+- **Registry missing/first write** → readers fall back to the repo `apps.json` seed until the first write materializes it on R2; a transient R2 error fails set-matrix safe (no stale matrix).
