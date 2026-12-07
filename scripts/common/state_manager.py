@@ -54,19 +54,25 @@ def _bucket() -> str:
     return publish._require_env("R2_BUCKET")
 
 
-def _state_key(provider: str) -> str:
+def state_object_key(app_code: str, provider: str) -> str:
     """R2 object key for an app+provider state, under the data prefix.
 
-    APP_CODE scopes the key so apps never share state. When APP_CODE is unset
-    (legacy/manual runs) the old flat name is used so nothing collides.
+    The single source of truth for the state path layout — reused by the sync
+    (via ``_state_key``) and by the registry's app-delete, so the format lives in
+    one place. A non-empty ``app_code`` scopes the key so apps never share state;
+    an empty one uses the legacy flat name so nothing collides.
     """
     from common import publish
 
     prefix = publish._require_env("R2_DATA_PREFIX").strip("/")
-    app_code = os.environ.get("APP_CODE", "").strip()
     if app_code:
         return f"{prefix}/state/{app_code}/{provider}.json"
     return f"{prefix}/state/{provider}_reviews.json"
+
+
+def _state_key(provider: str) -> str:
+    """The current run's state key — APP_CODE scopes it (unset = legacy name)."""
+    return state_object_key(os.environ.get("APP_CODE", "").strip(), provider)
 
 
 def _is_missing(exc) -> bool:
@@ -160,10 +166,14 @@ def load_state(provider: str) -> dict:
 
 
 def _serialize(state: dict) -> bytes:
-    state["state_version"] = STATE_VERSION
-    state["last_checked"] = now_iso()
-    state.setdefault("reviews", {})
-    return (json.dumps(state, ensure_ascii=False, indent=4) + "\n").encode("utf-8")
+    # Build the payload WITHOUT mutating the caller's dict — callers read their
+    # state after saving (e.g. main.publish() builds the dashboard file from the
+    # same objects prune_and_save later prunes), so stamping version/last_checked
+    # onto the caller would leak those keys back. Shallow copy is enough: we only
+    # read the nested reviews here, never mutate them.
+    payload = {**state, "state_version": STATE_VERSION, "last_checked": now_iso()}
+    payload.setdefault("reviews", {})
+    return (json.dumps(payload, ensure_ascii=False, indent=4) + "\n").encode("utf-8")
 
 
 def _save_with_retry(provider: str, state: dict, before_put=None) -> None:
@@ -210,18 +220,24 @@ def _save_with_retry(provider: str, state: dict, before_put=None) -> None:
             # If-None-Match, rather than failing the whole run.
             if not (_is_precondition_failed(exc) or _is_missing(exc)):
                 raise
-            # Another writer got there first (or deleted it): re-read, merge, retry.
+            # Another writer got there first (or the object was deleted): re-read,
+            # merge, retry. A quirk backend may answer an If-Match PUT against a
+            # concurrently-UPDATED object with NoSuchKey, so we still re-read first.
             try:
                 fresh = client.get_object(Bucket=bucket, Key=key)
                 remote = _parse_and_migrate(fresh["Body"].read().decode("utf-8"), key)
                 _etags[key] = fresh.get("ETag")
             except Exception as get_exc:
                 if _is_missing(get_exc):
-                    # It was deleted between our put and read; create it next loop.
-                    remote = _empty_state()
+                    # The object is genuinely GONE. Only `delete app` removes a
+                    # state object, so the app was deleted mid-run — ABANDON the
+                    # save instead of recreating it (recreating would resurrect a
+                    # deleted app's state, leaving an orphan or stale baseline if
+                    # the appcode is later reused). It is no longer synced anyway.
+                    LOG.info("State %s is gone (app deleted mid-run?); abandoning save", key)
                     _etags.pop(key, None)
-                else:
-                    raise
+                    return
+                raise
             merged = merge_states(remote, state)
             state.clear()
             state.update(merged)

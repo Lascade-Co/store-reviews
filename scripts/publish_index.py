@@ -9,16 +9,20 @@ so there is exactly one writer and no concurrent-write race: it reads apps.json
 for the app list, downloads each app's already-published ``{appcode}.json`` from
 R2, counts the reviews still needing a human reply, and uploads the summary.
 
+It also posts the run's ONE combined Slack message: because the sync matrix fans
+a job out per app, no single app job knows the whole run's totals, so each app
+writes a per-run summary to R2 and this job — the only one that runs after the
+whole matrix — reads them all, keeps this run's, sums them and notifies once.
+
 Resilient by design: an app whose data file is missing or unreadable (e.g. its
 sync job failed, or it has never run) is still listed with ``pending: 0`` rather
 than dropped, so the rail always shows the full app roster.
 """
 
-import json
 import logging
 import os
 
-from common import publish
+from common import app_registry, publish
 from common.state_manager import now_iso
 
 
@@ -43,10 +47,9 @@ def _pending_count(payload: dict | None) -> int:
 
 
 def _load_apps() -> list[dict]:
-    with open("apps.json", encoding="utf-8") as handle:
-        data = json.load(handle)
-    apps = data.get("apps") if isinstance(data, dict) else None
-    return [app for app in apps or [] if isinstance(app, dict) and app.get("appcode")]
+    # The registry (R2 apps.json, dashboard-managed) is the source of truth; it
+    # falls back to the repo seed until the R2 object exists.
+    return app_registry.all_apps()
 
 
 def build_index(apps: list[dict]) -> dict:
@@ -60,6 +63,8 @@ def build_index(apps: list[dict]) -> dict:
             {
                 "appcode": app_code,
                 "appname": str(app.get("appname") or app_code),
+                # Carry status so the rail can badge a paused app; default active.
+                "status": str(app.get("status") or "active"),
                 "pending": _pending_count(payload),
                 "updated_at": payload.get("generated_at") if isinstance(payload, dict) else None,
             }
@@ -74,12 +79,42 @@ def upload_index(index: dict) -> None:
     LOG.info("Published dashboard index with %d app(s)", len(index.get("apps", [])))
 
 
+def _aggregate_run(apps: list[dict], run_id: str) -> tuple[int, int, list[str]]:
+    """Sum THIS run's per-app summaries → (total_new, total_auto, apps_with_new)."""
+    total_new = 0
+    total_auto = 0
+    apps_with_new: list[str] = []
+    for app in apps:
+        app_code = str(app.get("appcode", "")).strip()
+        if not app_code:
+            continue
+        summary = publish.download_run_summary(app_code)
+        if not isinstance(summary, dict):
+            continue  # app never ran, or its summary is missing/unreadable
+        # Count only summaries written by THIS run. A job that failed before
+        # writing its summary leaves the previous run's file behind (older run
+        # id); skipping it keeps stale counts out of the total.
+        if run_id and str(summary.get("run_id", "")).strip() != run_id:
+            continue
+        new = int(summary.get("new", 0) or 0)
+        total_new += new
+        total_auto += int(summary.get("auto", 0) or 0)
+        if new > 0:
+            apps_with_new.append(str(summary.get("appname") or app_code))
+    return total_new, total_auto, apps_with_new
+
+
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     apps = _load_apps()
     if not apps:
         LOG.warning("No apps in apps.json; writing an empty index")
     upload_index(build_index(apps))
+    # After the index is published, aggregate every app's per-run summary into one
+    # combined Slack message (fires only when new reviews arrived this run).
+    run_id = os.environ.get("GITHUB_RUN_ID", "").strip()
+    total_new, total_auto, apps_with_new = _aggregate_run(apps, run_id)
+    publish.notify_slack(total_new, total_auto, apps_with_new)
 
 
 if __name__ == "__main__":

@@ -1,8 +1,9 @@
 """Entry point: sync both stores and publish the app's dashboard data file.
 
 Both providers run sequentially in ONE process so a single writer builds the
-app's pending-list file on R2 (no race), then one Slack notification is sent
-for the whole run.
+app's pending-list file on R2 (no race), then records this app's per-run counts.
+The Slack notification is not sent here: the matrix runs one job per app, so the
+single publish-index job sums every app's counts and posts one combined message.
 """
 
 import logging

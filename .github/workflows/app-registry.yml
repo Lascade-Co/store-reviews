@@ -1,0 +1,86 @@
+name: App Registry
+run-name: "${{ inputs.action || 'upsert' }} · ${{ inputs.app_code }}"
+
+# Workflow 3 of the web dashboard: dispatched from the browser (the same
+# fine-grained PAT used for replies) to manage the app list on R2 — the source
+# of truth the sync reads. One entry point, routed by the `action` input:
+#   upsert            — add a new app or edit an existing one (appcode immutable).
+#                       PAYLOAD carries the fields the "Add app" form collects.
+#   pause / activate  — flip an app's status. A paused app is KEPT (and its data)
+#                       but dropped from the sync matrix until re-activated.
+#   delete            — remove the app from the registry and delete its R2 data
+#                       (the dashboard file, the per-run summary, the state
+#                       objects). The RAG corpus (vector DB) is left untouched.
+# All writes to apps.json use an ETag conditional put (optimistic lock), so two
+# dashboard edits never clobber each other. No store credentials are needed —
+# this workflow only touches R2, never the corpus/vector DB or the stores.
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "What to do: upsert | pause | activate | delete"
+        required: false
+        type: choice
+        options: [upsert, pause, activate, delete]
+        default: upsert
+      app_code:
+        description: "Target appcode (upsert also carries it inside payload)"
+        required: true
+        type: string
+      payload:
+        description: "upsert mode: JSON object {appcode, appname, infisical_slug, type, autoreply, features}"
+        required: false
+        type: string
+
+defaults:
+  run:
+    shell: seal-bash-e {0}
+
+jobs:
+  manage:
+    # Every registry action (upsert / pause / activate / delete) is just an R2
+    # write: an ETag put to apps.json, plus (for delete) removing the app's own R2
+    # objects. No corpus, no store credentials, no embedding model.
+    name: ${{ inputs.action }} app
+    runs-on: ubuntu-latest
+    # Reads/writes R2 secrets, so (per the sealed-workflow policy) it runs in an
+    # allowed environment.
+    environment: production
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    # One writer at a time for apps.json — the ETag put already makes concurrent
+    # writes safe, this just avoids needless retries.
+    concurrency:
+      group: app-registry
+      cancel-in-progress: false
+    steps:
+      - name: Seal job output
+        uses: Lascade-Co/actions/actions/seal@seal-v1
+      # Checkout so the repo apps.json is available as the one-time seed the first
+      # time the R2 registry is written (migration without a separate step).
+      - name: Checkout Repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Setup Python
+        uses: actions/setup-python@42375524e23c412d93fb67b49958b491fce71c38
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install Dependencies
+        # Only the R2 client is needed here (not the embedding/corpus stack), so
+        # install the lean set to keep this edit fast.
+        run: python -m pip install --upgrade pip boto3 requests
+      - name: Apply registry change
+        env:
+          REGISTRY_ACTION: ${{ inputs.action }}
+          APP_CODE: ${{ inputs.app_code }}
+          PAYLOAD: ${{ inputs.payload }}
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          R2_DATA_PREFIX: ${{ secrets.R2_DATA_PREFIX }}
+        run: python scripts/app_registry_action.py
+      - if: always()
+        uses: Lascade-Co/actions/actions/seal-upload@seal-v1

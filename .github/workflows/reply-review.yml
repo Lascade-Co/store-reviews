@@ -113,20 +113,6 @@ jobs:
       # enough — it only needs apps.json and the scripts.
       - name: Checkout Repository
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-      - name: Resolve app from apps.json
-        # The dashboard only knows the appcode; look up the matching Infisical
-        # slug (to fetch secrets) and display name from apps.json.
-        id: app
-        run: |
-          set -euo pipefail
-          obj="$(jq -c --arg c "${APP_CODE}" '.apps[] | select(.appcode == $c)' apps.json)"
-          if [ -z "${obj}" ]; then
-            echo "No app in apps.json has appcode '${APP_CODE}'." >&2
-            exit 1
-          fi
-          echo "infisical_slug=$(echo "${obj}" | jq -r '.infisical_slug')" >> "$GITHUB_OUTPUT"
-          echo "appname=$(echo "${obj}" | jq -r '.appname')" >> "$GITHUB_OUTPUT"
-          echo "type=$(echo "${obj}" | jq -r '.type // ""')" >> "$GITHUB_OUTPUT"
       - name: Setup Python
         uses: actions/setup-python@42375524e23c412d93fb67b49958b491fce71c38
         with:
@@ -136,6 +122,17 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install -r requirements.txt
+      - name: Resolve app from the R2 registry
+        # The dashboard only knows the appcode; look up the matching Infisical
+        # slug (to fetch secrets), display name and type from the R2 registry.
+        id: app
+        env:
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          R2_DATA_PREFIX: ${{ secrets.R2_DATA_PREFIX }}
+        run: python scripts/resolve_app.py
       - name: Fetch review secrets from Infisical
         uses: Infisical/secrets-action@v1.0.15
         with:
@@ -191,29 +188,6 @@ jobs:
         uses: Lascade-Co/actions/actions/seal@seal-v1
       - name: Checkout Repository
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-      - name: Resolve app from apps.json
-        # Feed (new seeds) needs the app's category (type) from apps.json so rows
-        # are tagged for type-scoped retrieval. Edit already carries type+app in
-        # its payload, so a corpus row whose app was removed from apps.json must
-        # still be editable — tolerate a miss for edit (emit empty type) instead
-        # of failing the job, which the dashboard can't observe.
-        id: app
-        env:
-          ACTION: ${{ inputs.action }}
-        run: |
-          set -euo pipefail
-          obj="$(jq -c --arg c "${APP_CODE}" '.apps[] | select(.appcode == $c)' apps.json)"
-          if [ -z "${obj}" ]; then
-            if [ "${ACTION}" = "edit" ]; then
-              echo "App '${APP_CODE}' not in apps.json; proceeding (edit carries its own type)." >&2
-              echo "type=" >> "$GITHUB_OUTPUT"
-            else
-              echo "No app in apps.json has appcode '${APP_CODE}'." >&2
-              exit 1
-            fi
-          else
-            echo "type=$(echo "${obj}" | jq -r '.type // ""')" >> "$GITHUB_OUTPUT"
-          fi
       - name: Setup Python
         uses: actions/setup-python@42375524e23c412d93fb67b49958b491fce71c38
         with:
@@ -223,6 +197,21 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install -r requirements.txt
+      - name: Resolve app from the R2 registry
+        # Feed (new seeds) needs the app's category (type) from the registry so
+        # rows are tagged for type-scoped retrieval. Edit already carries type+app
+        # in its payload, so a corpus row whose app was purged must still be
+        # editable — ALLOW_MISSING lets resolve emit an empty type for edit
+        # instead of failing the job, which the dashboard can't observe.
+        id: app
+        env:
+          ALLOW_MISSING: ${{ inputs.action == 'edit' }}
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          R2_DATA_PREFIX: ${{ secrets.R2_DATA_PREFIX }}
+        run: python scripts/resolve_app.py
       - name: Cache embedding model
         uses: actions/cache@v4
         with:

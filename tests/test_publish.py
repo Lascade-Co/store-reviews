@@ -8,6 +8,7 @@ from common.publish import (
     encode_payload,
     notify_slack,
     publish,
+    write_run_summary,
 )
 from common.review_sync import collect_new_reviews
 
@@ -119,17 +120,17 @@ class BuildListTests(unittest.TestCase):
         self.assertEqual([item["review_id"] for item in result["reviews"]], ["r2", "r1"])
 
 
-class PublishNotifyTests(unittest.TestCase):
-    """Slack's count must equal what the dashboard shows: new AND pending only."""
+class PublishRunSummaryTests(unittest.TestCase):
+    """The recorded run summary must count what the dashboard shows: new AND pending."""
 
     def _publish(self, new_entries, states):
         with patch("common.publish.download_current", return_value=None), patch(
             "common.publish.upload"
-        ), patch("common.publish.notify_slack") as notify:
+        ), patch("common.publish.write_run_summary") as record:
             publish(APP, states, new_entries)
-        return notify
+        return record
 
-    def test_notify_counts_only_pending_new_reviews(self):
+    def test_records_only_pending_new_reviews(self):
         # Two freshly-fetched reviews, but "answered1" already had a store reply
         # (its reply_sent flag is set) so it is filtered off the dashboard.
         new_entries = [entry("appstore", "new1"), entry("appstore", "answered1")]
@@ -143,20 +144,33 @@ class PublishNotifyTests(unittest.TestCase):
             "playstore": {"reviews": {}},
         }
 
-        notify = self._publish(new_entries, states)
+        record = self._publish(new_entries, states)
 
-        notify.assert_called_once_with(1, APP, 0)  # not 2 — the replied one is excluded
+        record.assert_called_once_with(APP, 1, 0)  # not 2 — the replied one is excluded
 
-    def test_notify_counts_all_when_every_new_review_is_pending(self):
+    def test_records_all_when_every_new_review_is_pending(self):
         new_entries = [entry("appstore", "n1"), entry("playstore", "n2")]
         states = {
             "appstore": {"reviews": {"n1": {}}},
             "playstore": {"reviews": {"n2": {}}},
         }
 
-        notify = self._publish(new_entries, states)
+        record = self._publish(new_entries, states)
 
-        notify.assert_called_once_with(2, APP, 0)
+        record.assert_called_once_with(APP, 2, 0)
+
+    def test_no_summary_written_when_no_pending_new_reviews(self):
+        # A freshly-fetched review that already had a store reply is recorded but
+        # filtered off the dashboard → 0 pending → no run summary PUT.
+        new_entries = [entry("appstore", "answered1")]
+        states = {
+            "appstore": {"reviews": {"answered1": {"apple_reply_sent": True}}},
+            "playstore": {"reviews": {}},
+        }
+
+        record = self._publish(new_entries, states)
+
+        record.assert_not_called()
 
     def test_auto_replied_entry_stays_pending_and_is_counted(self):
         # An auto-replied review: its state carries auto_replied + a reply hash,
@@ -177,9 +191,9 @@ class PublishNotifyTests(unittest.TestCase):
             },
         }
 
-        notify = self._publish(new_entries, states)
+        record = self._publish(new_entries, states)
 
-        notify.assert_called_once_with(1, APP, 1)  # pending=1, auto=1
+        record.assert_called_once_with(APP, 1, 1)  # pending=1, auto=1
 
 
 class CollectNewReviewsTests(unittest.TestCase):
@@ -226,24 +240,40 @@ class CollectNewReviewsTests(unittest.TestCase):
 
 
 class NotifySlackMessageTests(unittest.TestCase):
-    def test_message_includes_auto_and_manual_counts(self):
+    def test_combined_message_lists_apps_and_run_totals(self):
         inst = Mock()
         with patch.dict(os.environ, {"SITE_BASE_URL": "https://x.example"}), patch(
             "common.publish.SlackClient", return_value=inst
         ):
-            notify_slack(3, APP, 1)
+            notify_slack(7, 5, ["Kayak", "Hotels.com", "Skyscanner"])
         text = inst.post_review.call_args.args[0]
-        self.assertIn("*New Reviews:* 3", text)
-        self.assertIn("*Auto-replied:* 1", text)
-        self.assertIn("*Needs manual reply:* 2", text)
+        self.assertIn("*Apps:* Kayak, Hotels.com, Skyscanner", text)
+        self.assertIn("*New Reviews:* 7", text)
+        self.assertIn("*Auto-replied:* 5", text)
+        self.assertIn("*Needs manual reply:* 2", text)  # 7 - 5
         # Links to the single combined dashboard root — never a per-app ?app= link.
         self.assertIn("*Dashboard:* https://x.example/", text)
         self.assertNotIn("?app=", text)
 
     def test_no_message_when_no_new_reviews(self):
         with patch("common.publish.SlackClient") as slack:
-            notify_slack(0, APP, 0)
+            notify_slack(0, 0, [])
         slack.assert_not_called()
+
+
+class WriteRunSummaryTests(unittest.TestCase):
+    def test_writes_runs_key_stamped_with_run_id(self):
+        with patch.dict(os.environ, {"R2_DATA_PREFIX": "pfx", "GITHUB_RUN_ID": "RUN42"}), patch(
+            "common.publish.put_json"
+        ) as put:
+            write_run_summary(APP, 5, 2)
+        key, payload = put.call_args.args
+        self.assertEqual(key, "pfx/runs/appcode.json")  # under the runs/ prefix
+        self.assertEqual(payload["run_id"], "RUN42")
+        self.assertEqual(payload["new"], 5)
+        self.assertEqual(payload["auto"], 2)
+        self.assertEqual(payload["manual"], 3)  # new - auto
+        self.assertEqual(payload["appcode"], "appcode")
 
 
 if __name__ == "__main__":

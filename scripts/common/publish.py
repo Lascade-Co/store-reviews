@@ -66,17 +66,56 @@ def decode_payload(blob: str) -> dict | None:
     return data if isinstance(data, dict) else None
 
 
-def download_current(app_code: str) -> dict | None:
-    """Fetch the previous pending-list from R2, or None when absent/invalid."""
+def _download_json(key: str, describe: str) -> dict | None:
+    """Fetch and decode a JSON object from R2 by key, or None when absent/invalid."""
     client = _r2_client()
     try:
-        response = client.get_object(Bucket=_require_env("R2_BUCKET"), Key=_object_key(app_code))
+        response = client.get_object(Bucket=_require_env("R2_BUCKET"), Key=key)
     except client.exceptions.NoSuchKey:
         return None
     except Exception as exc:  # first run, missing bucket perms, etc.
-        LOG.warning("Could not download previous dashboard file: %s", exc)
+        LOG.warning("Could not download %s: %s", describe, exc)
         return None
     return decode_payload(response["Body"].read().decode("utf-8"))
+
+
+def download_current(app_code: str) -> dict | None:
+    """Fetch the previous pending-list from R2, or None when absent/invalid."""
+    return _download_json(_object_key(app_code), "previous dashboard file")
+
+
+def _runs_key(app_code: str) -> str:
+    prefix = _require_env("R2_DATA_PREFIX").strip("/")
+    return f"{prefix}/runs/{app_code}.json"
+
+
+def write_run_summary(app_details: dict, new_count: int, auto_count: int) -> None:
+    """Record this app's per-run counts to R2 for the combined Slack message.
+
+    The sync matrix fans one job out per app, so no single job knows the whole
+    run's totals. Each app writes its own tiny summary here (stamped with the
+    GitHub run id); the single publish-index job that runs after the matrix reads
+    them all back, keeps only this run's, sums them and posts ONE message. Written
+    every run (even with zero new) so a stale file left by a job that failed
+    before this step — it keeps an older run id — is ignored by the aggregator.
+    """
+    app_code = app_details.get("appcode", "")
+    summary = {
+        "run_id": os.environ.get("GITHUB_RUN_ID", "").strip(),
+        "appcode": app_code,
+        "appname": app_details.get("appname") or app_code,
+        "new": int(new_count),
+        "auto": int(auto_count),
+        "manual": max(int(new_count) - int(auto_count), 0),
+        "at": now_iso(),
+    }
+    put_json(_runs_key(app_code), summary)
+    LOG.info("Recorded run summary for %s: %d new, %d auto-replied", app_code, summary["new"], summary["auto"])
+
+
+def download_run_summary(app_code: str) -> dict | None:
+    """Read one app's per-run summary (written by ``write_run_summary``)."""
+    return _download_json(_runs_key(app_code), f"run summary for {app_code}")
 
 
 def put_json(key: str, payload: dict) -> None:
@@ -175,50 +214,51 @@ def build_list(
     }
 
 
-def notify_slack(new_count: int, app_details: dict, auto_count: int = 0) -> None:
-    """One message per run, only when new reviews arrived.
+def notify_slack(total_new: int, total_auto: int, app_names: list[str]) -> None:
+    """Post ONE combined run notification covering every app.
 
-    The link points at the single combined dashboard (its root) — not a per-app
-    URL. The dashboard lists every app in a left rail with unread badges, so one
-    link covers them all; the message still names the app + counts so the team
-    knows which app to open.
+    The dashboard is unified (one left-rail list of all apps), so a single
+    message per run — not one per app — matches it. Fires only when new reviews
+    arrived this run; lists the apps that got them plus run-wide totals, and
+    links the single combined dashboard root (never a per-app ``?app=`` URL).
+    Called once by the publish-index job after it aggregates every app's
+    per-run summary.
     """
-    if new_count <= 0:
+    if total_new <= 0:
         return
     site = os.environ.get("SITE_BASE_URL", "").strip().rstrip("/")
     if not site:
         LOG.warning("SITE_BASE_URL not set; skipping Slack notification")
         return
-    app_name = app_details.get("appname") or app_details.get("appcode", "")
-    app_code = app_details.get("appcode", "")
-    # Of the new reviews, how many the sync auto-handled vs. how many still need a
-    # human reply on the dashboard (derivable, but shown explicitly for clarity).
-    manual_count = max(new_count - auto_count, 0)
+    # How many of the run's new reviews still need a human on the dashboard.
+    manual_count = max(total_new - total_auto, 0)
+    apps_label = ", ".join(name for name in app_names if name) or "—"
     try:
         slack = SlackClient()
         # Labelled fields (bold labels via *…*). Slack trims real leading/trailing
         # whitespace, so U+2800 (Braille blank — a printable Symbol, not
-        # whitespace) is used to frame the message with a blank line top and bottom.
+        # whitespace) is used to frame the message with a blank line at the bottom.
         slack.post_review(
-            f"*App Code:* {app_code}\n"
-            f"*App Name:* {app_name}\n"
-            f"*New Reviews:* {new_count}\n"
-            f"*Auto-replied:* {auto_count}\n"
+            f"*Apps:* {apps_label}\n"
+            f"*New Reviews:* {total_new}\n"
+            f"*Auto-replied:* {total_auto}\n"
             f"*Needs manual reply:* {manual_count}\n"
             f"*Dashboard:* {site}/\n"
             f"⠀\n"
-
         )
     except Exception:
-        # Notification is best-effort: the data file is already uploaded.
+        # Notification is best-effort: the data files are already uploaded.
         LOG.warning("Slack notification failed; dashboard data was published anyway", exc_info=True)
 
 
 def publish(app_details: dict, states: dict, new_entries: list[dict]) -> None:
-    """Merge, upload, and notify. states = {"appstore": ..., "playstore": ...}.
+    """Merge, upload, and record this app's run summary. states = {"appstore": ..., "playstore": ...}.
 
     ``app_details`` is the app object from apps.json ({appname, appcode,
-    infisical_slug}); appcode names the R2 file and dashboard link.
+    infisical_slug}); appcode names the R2 file and dashboard link. The Slack
+    notification is NOT sent here: the matrix runs one job per app, so each app
+    only records its counts and the single publish-index job posts one combined
+    message for the whole run.
     """
     app_code = app_details["appcode"]
     previous = download_current(app_code)
@@ -227,7 +267,14 @@ def publish(app_details: dict, states: dict, new_entries: list[dict]) -> None:
     # Count only NEW reviews that are actually pending — i.e. shown on the
     # dashboard. A freshly-fetched review that already had a store reply is
     # recorded but filtered out of the dashboard; it must not inflate the
-    # "new reviews received" number so Slack matches what the dashboard shows.
+    # "new reviews received" number so the combined message matches the dashboard.
     new_pending = sum(1 for entry in new_entries if _entry_is_pending(entry, states))
     auto_count = sum(1 for entry in new_entries if entry.get("auto_replied"))
-    notify_slack(new_pending, app_details, auto_count)
+    # Only write a run summary when this app actually has new pending reviews. An
+    # app with none contributes 0 to the combined Slack message whether or not it
+    # writes (the aggregator is run-id gated and ignores absent/stale summaries),
+    # so skipping saves one R2 PUT per quiet app each run.
+    if new_pending:
+        write_run_summary(app_details, new_pending, auto_count)
+    else:
+        LOG.info("No new pending reviews for %s; skipping run summary", app_details.get("appcode", ""))

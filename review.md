@@ -50,14 +50,15 @@ detailed explanation further down.
 
 1. **Collect the required credentials** — Apple and/or Google API keys, plus your app's Infisical
    project slug and a chosen **appcode**. → See [What You Need](#what-you-need) and [Getting the Credentials](#getting-the-credentials--exact-steps).
-2. **Choose a Slack channel** — use the shared `#store-reviews` channel (ID `C0C1190TA05`, the bot is
-   already in it) or create your own and invite `@ReviewTravel`. → See [Step 1 — Slack Channel](#step-1--slack-channel).
+2. **Slack channel (one-time, skip if already set up)** — the run posts one combined message to a
+   single central channel (`SLACK_CHANNEL_ID` repo secret), not per app. → See [Step 1 — Slack Channel](#step-1--slack-channel).
 3. **Create the `/reviews` folder in Infisical** — in your app's project, **Production** environment.
    → See [Step 2 — Infisical](#step-2--infisical).
-4. **Add the required secrets** — the App Store / Google Play keys and `SLACK_CHANNEL_ID`. → See
-   [Step 2 — Infisical](#step-2--infisical).
-5. **Add the app to [`apps.json`](apps.json)** — one object with `appname`, `appcode`,
-   `infisical_slug`, `type`, and `autoreply`. This is the actual onboarding. → See [Step 3 — Add the App to apps.json](#step-3--add-the-app-to-appsjson).
+4. **Add the required secrets** — the App Store / Google Play keys (`SLACK_CHANNEL_ID` is central, not
+   per app). → See [Step 2 — Infisical](#step-2--infisical).
+5. **Register the app from the dashboard** — click **Add app** and fill in `appname`, `appcode`,
+   `infisical_slug`, `type`, `autoreply` (and optional `features`). This writes the R2 registry; it is
+   the actual onboarding. → See [Step 3 — Register the App](#step-3--register-the-app-from-the-dashboard).
 6. **Run the review sync manually** — `store-reviews` → **Actions → Review Sync (Central) → Run
    workflow**, with your `appcode` as `app_code`. → See [Step 4 — First Run and Verification](#step-4--first-run-and-verification).
 7. **Verify** — the dashboard shows the app, and new reviews trigger a Slack notification.
@@ -80,7 +81,7 @@ Steps 1–5 are one-time setup. After the first run, the daily schedule handles 
 | An **appcode** (short id you choose) | Names the R2 data file, the `?app=` dashboard link, and the state folder. → [details](#step-3--add-the-app-to-appsjson) |
 | An **appname** (display name) | Shown on the dashboard and in the Slack notification. → [details](#step-3--add-the-app-to-appsjson) |
 | A **type** (`flight`/`car`/`hotel`) | The category used by RAG retrieval to find similar past replies. → [details](#step-3--add-the-app-to-appsjson) |
-| A Slack channel (shared or dedicated) | Where new-review notifications are posted. → [details](#step-1--slack-channel) |
+| A Slack channel (one-time, central) | Where the one combined per-run notification is posted — set once for the whole repo, not per app. → [details](#step-1--slack-channel) |
 | A fine-grained **GitHub token** (per developer) | Required only to send replies from the dashboard. → [details](#github-token) |
 
 **Which platforms?** An app can be **iOS only**, **Android only**, or **both**. Only provide the
@@ -102,8 +103,8 @@ App Store / Google Play
         │           review data + any draft written to storage (Cloudflare R2)
         │           if autoreply → draft is judged + (re)vetted, sent only if approved
         ▼
-  Slack notification  ──►  App Code / App Name / New Reviews: N / Dashboard: <dashboard>/
-        │
+  Slack notification  ──►  ONE combined message for the whole run (after all apps):
+        │                   Apps / New Reviews: N / Auto-replied / Needs manual / Dashboard/
         ▼
   Web Dashboard  ──►  all apps in a left rail (unread badges); pick one, review,
         │            edit, or rewrite the reply → clicks Reply
@@ -142,7 +143,8 @@ Detailed explanations of each stage:
 Once an app is connected, the routine for handling a review is:
 
 1. A **new review** is detected on the next daily sync.
-2. A **Slack notification** is posted to the app's channel with a link to the dashboard.
+2. One **Slack notification** for the whole run (covering every app that got new reviews) is posted to
+   the team channel with a link to the dashboard.
 3. The developer **opens the dashboard** from that link.
 4. The developer **reads the AI-suggested reply** (if one was drafted).
 5. The developer **edits it** if needed (or writes a new one).
@@ -165,10 +167,10 @@ Two dashboard controls work with the learning corpus (see
   testing before any real replies exist). The feed job embeds and upserts into the LanceDB table right
   away — it does **not** write a pending file.
 - **View corpus** — open the corpus viewer (`?view=corpus`): a searchable/filterable table of every
-  stored review→reply example, served from the public `corpus.json` snapshot (including each row's
-  embedding vector, viewable in an inspector). Each row can
-  be **edited** (re-embeds + upserts by key via `action=edit`) or **deleted** (removes one row by key via
-  `action=delete`) — both token-gated like Feed/Reply, and both re-publish the snapshot.
+  stored review→reply example (app, type, store, rating, language, review, reply), served from the
+  public `corpus.json` snapshot. Each row can be **edited** (re-embeds + upserts by key via
+  `action=edit`) or **deleted** (removes one row by key via `action=delete`) — both token-gated like
+  Feed/Reply, and both re-publish the snapshot.
 
 > The old **Clear corpus** button was removed from the dashboard (per-row **delete** replaces it). The
 > `clear` action still exists in `corpus_action.py` for a manual `workflow_dispatch` (emergency full
@@ -222,24 +224,29 @@ Gather these before you start (see [What You Need](#what-you-need) for the summa
 
 - **iOS:** App Store Connect API key (`.p8`), key ID, issuer ID, and the numeric Apple App ID.
 - **Android:** Google Play service account JSON and the app's package name.
-- **Both:** the app's Infisical project slug, a chosen appcode/appname/type, and a Slack channel.
+- **Both:** the app's Infisical project slug and a chosen appcode/appname/type. (The Slack channel is
+  central and one-time — not part of per-app onboarding.)
 
-Provide only the platform(s) the app uses. No Slack bot token is required — a shared bot posts for
-all apps (optionally, an app can use its own bot by adding a non-empty `SLACK_BOT_TOKEN` to its
-`/reviews` folder, which overrides the shared default).
+Provide only the platform(s) the app uses. No per-app Slack setup is required — one shared bot posts a
+single combined message for the whole run to one central channel (`SLACK_BOT_TOKEN` + `SLACK_CHANNEL_ID`
+repo secrets).
 
 ## Step 1 — Slack Channel
 
-Choose where this app's one-message-per-run notification lands:
+Notifications are **not per-app**: the dashboard is unified, so the run posts **one combined message**
+to a single team channel. This is configured **once** for the whole repo (a central `SLACK_CHANNEL_ID`
+repo secret), not per app — so when onboarding a new app there is usually **nothing to do here**.
 
-- **Shared channel (easiest):** use `#store-reviews` — set `SLACK_CHANNEL_ID` to `C0C1190TA05`. The
-  bot is already a member, so there is nothing to create.
+If the central channel is not yet set up (one-time), choose where the combined message lands:
+
+- **Shared channel (easiest):** use `#store-reviews` — set the repo secret `SLACK_CHANNEL_ID` to
+  `C0C1190TA05`. The bot is already a member, so there is nothing to create.
 - **Dedicated channel:** create the channel, run `/invite @ReviewTravel`, then copy its channel ID
-  (channel name → View channel details → bottom of the About tab, starts with `C`). → See
-  [Slack Channel ID](#slack-channel-id).
+  (channel name → View channel details → bottom of the About tab, starts with `C`) and use it as the
+  repo secret `SLACK_CHANNEL_ID`. → See [Slack Channel ID](#slack-channel-id).
 
-Use the chosen ID as `SLACK_CHANNEL_ID` in Step 2. The bot only **posts** to the channel — Slack is
-notify-only; replies happen on the dashboard, not in Slack threads.
+The bot only **posts** to the channel — Slack is notify-only; replies happen on the dashboard, not in
+Slack threads.
 
 ## Step 2 — Infisical
 
@@ -256,8 +263,7 @@ Production
     ├── APPSTORE_ISSUER_ID                  # iOS
     ├── APPSTORE_APPLE_ID                   # iOS
     ├── GOOGLE_PLAY_PACKAGE_NAME            # Android
-    ├── GOOGLE_PLAY_SERVICE_ACCOUNT_JSON    # Android
-    └── SLACK_CHANNEL_ID                    # both
+    └── GOOGLE_PLAY_SERVICE_ACCOUNT_JSON    # Android
 ```
 
 | Secret | Value | Needed for |
@@ -268,32 +274,37 @@ Production
 | `APPSTORE_APPLE_ID` | Numeric Apple app ID | iOS |
 | `GOOGLE_PLAY_PACKAGE_NAME` | e.g. `com.lascade.myapp` | Android |
 | `GOOGLE_PLAY_SERVICE_ACCOUNT_JSON` | The service-account JSON, **base64-encoded** (`base64 -w0 key.json`) | Android |
-| `SLACK_CHANNEL_ID` | The channel ID from [Step 1](#step-1--slack-channel) | both |
 
-For an iOS-only or Android-only app, add only that platform's secrets plus `SLACK_CHANNEL_ID`.
+For an iOS-only or Android-only app, add only that platform's secrets. `SLACK_CHANNEL_ID` is **not**
+per-app — it is a single central repo secret (see [Step 1](#step-1--slack-channel)), so it is not
+listed here.
 
 <ins>For how to obtain each value, see [Getting the Credentials — exact steps](#getting-the-credentials--exact-steps).</ins>
 
-## Step 3 — Add the App to apps.json
+## Step 3 — Register the App (from the dashboard)
 
-Add one object for the app to [`apps.json`](apps.json) (in this repo, on `main`):
+The app list is the **R2 app registry** (`apps.json` on R2), managed from the dashboard — not the repo
+file. On the dashboard, click **Add app** (bottom of the left rail) and fill in the fields below, then
+**Add app**. This dispatches the `app-registry` workflow, which validates the fields and writes the
+registry on R2 (an ETag conditional put); the scheduled sync picks the app up on its next run. No
+commit, no code change. (The repo [`apps.json`](apps.json) is only the initial **seed/fallback**, used
+until the R2 registry exists; the first registry write migrates the seed automatically.)
 
-```json
-{
-  "apps": [
-    { "appname": "Flights70", "appcode": "D1AF", "infisical_slug": "flights70", "type": "flight", "autoreply": false },
-    { "appname": "Hotels70",  "appcode": "D1AH", "infisical_slug": "hotels70",  "type": "hotel",  "autoreply": false },
-    { "appname": "Your App",  "appcode": "your_app_code", "infisical_slug": "your-infisical-slug", "type": "flight", "autoreply": false }
-  ]
-}
-```
+> The registry holds only non-secret metadata. The app's **store API keys still live in Infisical**
+> (Step 2) — the dashboard cannot provision those. Register the app only after its Infisical `/reviews`
+> project exists, or it will sync with "not configured" and show no reviews.
 
-That object is the entire onboarding — the scheduled workflow reads `apps.json` at runtime and picks
-up the new app on its next run. No trigger workflow, no dispatch token, no code change. Each key:
+Manage existing apps from the same screen (**All apps** tab): **edit** metadata, **pause** (keep the
+app and its data but stop syncing), **activate**, or **delete** (remove the app and its R2 data —
+reviews, run summary, state; the **RAG corpus it contributed is kept**). Every change is a token-gated
+workflow dispatch (the same token as replies, "Actions: Read and write").
 
-- **`appcode`** — a short id **you choose**. It names the R2 data file (`<appcode>.json`), the
-  `?app=<appcode>` dashboard link, and the state folder (`state/<appcode>/` on R2). Keep it stable once
-  set. Use the platform code(s) as the appcode:
+Fields:
+
+- **`appcode`** — a short id **you choose** (letters, digits, underscore). It names the R2 data file
+  (`<appcode>.json`), the `?app=<appcode>` dashboard link, and the state folder (`state/<appcode>/` on
+  R2), so it is **immutable** once created (to rename, add a new app and delete the old one). Use the
+  platform code(s) as the appcode:
 
   - **Cross-platform (e.g. Flutter — one app on both stores):** the app has a **separate code per
     platform**, so join the two — `<android_code>_<ios_code>` — e.g. `D1AS_D1IS` (`D1AS` = Android,
@@ -307,21 +318,30 @@ up the new app on its next run. No trigger workflow, no dispatch token, no code 
 
 - **`appname`** — the display name shown on the dashboard and in the Slack notification.
 
-- **`type`** — the app category (`flight`, `car`, or `hotel`). RAG retrieval only pulls example replies
-  from the **same type**, so similar reviews across apps of the same category share precedent.
+- **`type`** — the app category, a **free-form** label you type (e.g. `flight`, `car`, `hotel`, or any
+  new category like `insurance`). It is stored **trimmed and lowercased**. RAG retrieval only pulls
+  example replies from the **same type**, so apps sharing a category share precedent — use the same
+  spelling across apps of one category.
 
 - **`autoreply`** — `false` (default) drafts the reply for a human to approve on the dashboard; `true`
   auto-sends a gated draft **only after it clears the judge-backed vetting loop** (see
   [Send decision](#send-decision-auto-reply-vetting)). Leave it `false` unless you explicitly want
   hands-off sending for that app.
 
-To stop syncing an app, remove its object; its `state/<appcode>/` objects on R2 stay untouched.
+- **`features`** *(optional)* — a short summary of what the app does. Shown on the Manage page **and**
+  used as the "About this app" block in the reply-generation and judge prompts (passed via `APP_FEATURES`),
+  so Codex grounds replies in what the app actually is. Empty → the block is omitted. Keep it short and
+  factual (a wrong description would mislead the model).
+
+To stop syncing an app, **pause** it on the dashboard (it and its data stay, just dropped from the sync
+matrix); **delete** it to also remove its R2 data (reviews, run summary, state). The RAG corpus it
+contributed is kept either way.
 
 ## Step 4 — First Run and Verification
 
 1. Run it manually without waiting for the cron: `store-reviews` → **Actions → Review Sync (Central)
-   → Run workflow**, and set **app_code** to your app's `appcode` (leave it empty to sync every app in
-   `apps.json`).
+   → Run workflow**, and set **app_code** to your app's `appcode` (leave it empty to sync every active
+   app in the registry).
 2. Watch the run in `store-reviews` → Actions. Expect:
    - **Fetch review secrets from Infisical** turns the `/reviews` keys into environment variables.
    - **Sync Reviews and Publish Dashboard Data** runs. On this **first (baseline) run it records
@@ -330,9 +350,9 @@ To stop syncing an app, remove its object; its `state/<appcode>/` objects on R2 
    - State is **written to R2** under `<R2_DATA_PREFIX>/state/<appcode>/` automatically (no git commit).
      No Slack message is sent on the baseline run, since no new reviews are published.
 3. Confirm the run succeeded. The dashboard for a freshly connected app shows **no reviews** until new
-   ones arrive — that is expected. When the first new review comes in, the next sync posts a Slack
-   notification and it appears on the dashboard, where you click **Reply** (the first time asks for a
-   token, see [GitHub Token](#github-token)).
+   ones arrive — that is expected. When the first new review comes in, the next run posts the combined
+   Slack notification and it appears on the dashboard, where you click **Reply** (the first time asks
+   for a token, see [GitHub Token](#github-token)).
 
 From now on the schedule handles everything; no manual state setup is ever needed.
 
@@ -386,7 +406,7 @@ From now on the schedule handles everything; no manual state setup is ever neede
 ## Slack Channel ID
 
 [SLACK_CHANNEL_ID](https://app.slack.com)
-`(Tells the bot which Slack channel receives this app's per-run notification)`
+`(Central repo secret — the one channel that receives the combined per-run notification for all apps)`
 
 1. In Slack, open the channel → click the channel name → View channel details.
 2. Scroll to the bottom of the About tab and copy the Channel ID (starts with C).
@@ -434,12 +454,15 @@ fans out over every app in [`apps.json`](apps.json) and processes each as a para
   5. If the app set `autoreply: true`, sends any gated draft to the store immediately (marked
      `auto_replied`).
   6. Uploads the app's pending-review file `<appcode>.json` to Cloudflare R2.
-  7. Posts one Slack notification to the app's channel (notify-only, linking to the combined dashboard).
+  7. Records the app's per-run counts (`runs/<appcode>.json`, stamped with the GitHub run id) — no
+     Slack here: the combined message is posted once by `publish-index`.
   8. Prunes inactive reviews and saves state back to R2.
 - **`publish-index`** (one job for the whole run, after all `sync` jobs) writes `index.json` — one row
   per app plus an unread-badge count — so the combined dashboard loads its left rail in a single fetch.
   Single writer (no race): it just reads each app's already-published `<appcode>.json` back from R2 and
-  summarises them (it does **not** touch the embedding model or the corpus).
+  summarises them (it does **not** touch the embedding model or the corpus). It then sums every app's
+  `runs/<appcode>.json` for **this** run and posts the **one combined Slack notification** (only when
+  the run produced new reviews), listing the apps plus run-wide new / auto-replied / needs-manual counts.
 - **`consolidate-corpus`** (one job for the whole run, **before** the `sync` matrix — sync `needs` it)
   folds the human replies captured during reply runs into the RAG corpus **before** this run's
   retrieval reads it, so there is no one-run lag. It is the **only** writer of the vector table and runs
@@ -467,9 +490,9 @@ text, never the database.
   in the feed job), and the **consolidation** job draining pending files written whenever a human sends
   a reply (so a dashboard reply becomes an example on the *next* sync, not instantly).
 - After every table write — consolidation and the feed/edit/clear/delete actions — `corpus.publish_snapshot()`
-  re-writes the public `corpus.json` (every row **including** its 1024-float embedding vector, which the
-  viewer can inspect) that the **View corpus** page reads. The vector adds ~10 KB/row; fine for the
-  current small corpus, droppable from `_SNAPSHOT_COLUMNS` if it grows large.
+  re-writes the public `corpus.json` that the **View corpus** page reads. The snapshot carries the text +
+  metadata columns **but not** the 1024-float embedding vector (the viewer doesn't show it, and it would
+  add ~10 KB/row) — the vectors stay in the LanceDB table, which is what retrieval queries.
 
 ### Embeddings (how "similar" is measured)
 
@@ -506,9 +529,12 @@ human precedent. Retrieval is always optional — any failure logs and proceeds 
   per-token OpenAI key or billing).
 - **All of a run's gated reviews go in ONE Codex invocation per provider**; it writes a
   `{review_id: reply}` JSON file the sync reads.
-- The prompt: match the voice of the attached human examples, reply in the review's language, be warm
-  and concise, **never** promise refunds/compensation or invent facts, redirect booking/payment issues
-  to the travel provider, and stay ≤340 characters.
+- The prompt has three parts: **About us** (we are an aggregator of third-party booking providers such
+  as Kayak — not a booking provider ourselves) + **About this app** (the app's `features` description,
+  passed via `APP_FEATURES`; omitted when empty) + the **rules** (match the human examples' voice, reply
+  in the review's language, sound human and not generic, **never** hallucinate or promise
+  refunds/fixes/features/dates, redirect any booking/payment/refund issue to the booking provider's
+  support, ≤340 chars) — followed by the review and its retrieved examples.
 - **Model + effort per role:** generation and judging run on **separate** models so the judge isn't
   grading its own model. Defaults (in `ai_reply.py`): generation `gpt-6.2-sol` @ `medium`, judge
   `gpt-6.2-astra` @ `medium`. Override without code via Actions variables `CODEX_MODEL` /
@@ -525,10 +551,12 @@ human. `autoreply: true` does **not** send the draft blindly; it must first clea
 (`ai_reply.vet_for_autosend`):
 
 1. **Judge** — a *second, independent* Codex call (`judge_replies`) scores the draft against the
-   send-safety rules (right language, actually addresses the review, no invented facts/refunds/dates,
-   redirects booking issues to the provider, tone fits the rating, ≤340 chars) and returns
-   `PASS`/`FAIL` + violations. Independent (fresh prompt, no generation context) so it is not grading
-   its own reasoning.
+   send-safety rules (right language, actually addresses the review, no invented facts/refunds/dates, no
+   claim that contradicts the app, redirects booking issues to the provider, tone fits the rating, ≤340
+   chars) and returns `PASS`/`FAIL` + violations. The judge prompt is a general strict-judge prompt plus
+   the same **About this app** block (so it can catch replies that misdescribe the app) — but no
+   generation context, so it is not grading its own reasoning. It runs on a **different model** from the
+   generator.
 2. **Regenerate on FAIL** — the draft is re-generated **with the judge's violations fed back** (reusing
    the generation path, so it keeps the RAG voice), then re-judged. Up to **`VET_MAX_ATTEMPTS` = 3**
    rounds.
@@ -539,6 +567,11 @@ human. `autoreply: true` does **not** send the draft blindly; it must first clea
    approved (possibly revised) reply is sent, and that revised text — not the original draft — is what
    gets recorded. The judge adds at most 3 extra Codex calls per auto-send candidate (negligible at
    this volume).
+
+The vetting outcome is recorded on the dashboard entry (`vet_outcome`, `vet_attempts`, `vet_reason`),
+so the card shows **why** a review was handled the way it was: an auto-replied card shows "passed review
+on attempt N", and a held card shows an amber "Auto-reply held — \<reason\> (after N attempts)" note
+above its editable draft. Draft-only apps and gate-closed reviews carry no vetting fields.
 
 ### The learning loop
 

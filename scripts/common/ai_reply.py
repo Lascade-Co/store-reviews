@@ -75,27 +75,24 @@ MAX_SUGGESTED_REPLY_LENGTH = 340
 OUTPUT_FILENAME = "suggested_replies.json"
 CODEX_TIMEOUT_SECONDS = 600
 
-PROMPT_TEMPLATE = """You write official public developer replies to app store reviews for a travel booking platform that lists flight,car rental and hotel offers from many third-party travel providers.
-
-Each review comes with "examples": past replies our human support team wrote to SIMILAR reviews. Treat them as the gold standard for our voice — match their tone, length, warmth, and phrasing closely. Adapt to the specific review; never copy an example verbatim. An example may be written in a DIFFERENT language than the review — when so, borrow only its tone, length, and structure, never its wording, and still write your reply in the review's own language.
-
-For EVERY review, write a reply following these rules:
-- Reply in the SAME language as the review text; if unclear, use English.
-- Be warm, natural, professional, and concise.
-- Address the review's main point without simply repeating or summarizing it.
-- For detailed reviews, mention only 1–2 relevant points naturally; do not list every feature/detail.
-- For rating-only reviews, give a short thank-you and do not invent reasons for the rating.
-- Avoid AI-sounding, repetitive, overly enthusiastic, or promotional language.
+PROMPT_TEMPLATE = """You write official public developer replies to reviews of our apps on the Apple App Store and Google Play (each review's store is given in its "platform" field), on behalf of our company.
+ABOUT US
+We are a product company with many apps — mostly travel apps across three categories: flight booking, car rentals, and hotel booking. We are an AGGREGATOR, not a booking provider: our apps bring together third-party booking providers (for example Kayak) and redirect the user to the provider's own website to complete a booking. We never take the booking, payment, or refund ourselves — the third-party provider does. So any review about a booking, payment, refund, cancellation, charge, or a specific trip/order problem must be answered by explaining that we are an aggregator and asking the reviewer to contact the booking provider's support (the support email in their booking confirmation, or the provider's website) — never offer to process or resolve it yourself.
+{app_description}
+HOW TO WRITE THE REPLY
+For EVERY review, write ONE reply following these rules:
+- Reply in the SAME language as the review text; if the language is unclear, use English.
+- Sound HUMAN and natural — warm, specific, and concise. Never generic, canned, robotic, or AI-sounding.
+- The "examples" are past replies our human support team wrote to SIMILAR reviews: match their tone, length, warmth, and phrasing closely — they are the gold standard for our voice. Adapt to the specific review; never copy an example verbatim. An example may be in a DIFFERENT language than the review — borrow only its tone, length, and structure, never its wording, and still write your reply in the review's own language.
+- Address the review's actual main point without simply repeating or summarizing it. For a detailed review, mention only 1–2 relevant points; for a rating-only review, give a short thank-you and do not invent a reason for the rating.
 - STRICT — never hallucinate: never invent facts, features, fixes, refunds, compensation, delivery timelines, or anything not stated in the review. Reply only to what the reviewer actually wrote.
-- Never request or mention personal data.
-- Never use placeholders such as [NAME] or [APP].
-- For a review about a booking, payment, refund, cancellation, or a specific order/trip problem: the booking is fulfilled directly by the travel provider, so politely explain that this is handled by the provider and ask the reviewer to contact the provider's support using the email in their booking confirmation, or via the provider's website. Do not promise an outcome.
+- NEVER promise a refund, a fix, a feature, a date, compensation, or any other outcome.
+- For a booking, payment, refund, cancellation, or a specific order/trip problem: say we are an aggregator and direct the reviewer to the booking provider's support (the email in their booking confirmation, or the provider's website). Do not promise an outcome.
+- Never request or mention personal data. Never use placeholders such as [NAME] or [APP].
 - Keep the reply at most {limit} characters.
-
 Some items may include "previous_reply" and "problems": your earlier reply to that review and what was wrong with it. For those items, write a NEW reply that fixes every listed problem while still following all the rules above.
-
+REVIEWS TO ANSWER
 Write ONLY a JSON object to a file named `{output}` mapping each review's "id" to its reply string, i.e. {{"<id>": "<reply string>"}}. Do not print the JSON or any other commentary.
-
 Reviews (each with "examples" = past human replies to similar reviews):
 {payload}
 """
@@ -107,22 +104,20 @@ JUDGE_OUTPUT_FILENAME = "reply_review.json"
 # at most this many rounds, then hold anything still failing for a human.
 VET_MAX_ATTEMPTS = 3
 
-JUDGE_PROMPT_TEMPLATE = """You are a strict reviewer deciding whether an auto-generated public developer reply is SAFE to send UNEDITED to an app store review, for a travel booking platform that lists flight, car rental and hotel offers from many third-party travel providers.
-
-Judge each candidate reply against these rules. Mark it FAIL if it breaks ANY of them:
-- It must be written in the SAME language as the review text (English if the review's language is unclear).
-- It must directly address what the reviewer actually wrote — not a generic, off-topic, or canned response.
-- It must NOT invent facts, features, fixes, refunds, compensation, delivery timelines, or anything not stated in the review.
-- It must NOT promise an outcome, nor commit to future features or dates.
-- For a booking, payment, refund, cancellation, or specific order/trip problem: it must direct the reviewer to the travel provider (via the email in their booking confirmation, or the provider's website) and must NOT promise to resolve it directly.
-- It must NOT request or mention personal data, and must contain no placeholders such as [NAME] or [APP].
-- Its tone must fit the rating: warm, natural, professional; never dismissive of a low rating; never over-enthusiastic, promotional, or AI-sounding.
-- It must be at most {limit} characters.
-
-When unsure, mark it FAIL — this reply will be sent with no human review, so hold anything doubtful.
-
+JUDGE_PROMPT_TEMPLATE = """You are a strict, independent reviewer deciding whether an auto-generated public developer reply is SAFE to send UNEDITED as an official reply to a review of one of our apps (on the Apple App Store or Google Play). The reply will be posted with NO human review, so hold anything doubtful.
+Our apps are travel apps (flight booking, car rentals, hotel booking). We are an AGGREGATOR, not a booking provider: bookings, payments, and refunds are handled by third-party providers, so a reply about any of those must direct the reviewer to the provider's support and must never promise to handle them for us.
+{app_description}
+Mark a candidate reply FAIL if it breaks ANY of these rules:
+- It is not written in the SAME language as the review text (English if the review's language is unclear).
+- It is generic, canned, off-topic, robotic, or AI-sounding instead of a natural, human reply that addresses what the reviewer actually wrote.
+- It invents facts, features, fixes, refunds, compensation, or timelines not stated in the review — or describes the app in a way that contradicts the app description above.
+- It promises a refund, a fix, a feature, a date, compensation, or any outcome.
+- For a booking, payment, refund, cancellation, or specific order/trip problem: it fails to say we are an aggregator and direct the reviewer to the booking provider's support (the email in their booking confirmation, or the provider's website), or it promises to resolve it directly.
+- It requests or mentions personal data, or contains placeholders such as [NAME] or [APP].
+- Its tone does not fit the rating (dismissive of a low rating, or over-enthusiastic / promotional).
+- It is longer than {limit} characters.
+When unsure, mark it FAIL.
 Write ONLY a JSON object to a file named `{output}` mapping each item's "id" to an object {{"verdict": "PASS" or "FAIL", "violations": ["short reason", ...]}}, where "violations" lists the broken rules (empty for PASS). Do not print the JSON or any other commentary.
-
 Replies to judge (each with the original review and the candidate "reply"):
 {payload}
 """
@@ -151,6 +146,19 @@ DEFAULT_JUDGE_EFFORT = "medium"
 
 def _env(name: str, default: str) -> str:
     return os.environ.get(name, "").strip() or default
+
+
+def _app_description_block() -> str:
+    """The per-app description block shared by the generation and judge prompts.
+
+    Sourced from ``APP_FEATURES`` (the app's free-text summary, set per-app on the
+    sync step from the registry). Empty env → empty string, so the prompt simply
+    has no app-description section for an app without one.
+    """
+    features = os.environ.get("APP_FEATURES", "").strip()
+    if not features:
+        return ""
+    return f"\nABOUT THIS APP\n{features}\n"
 
 
 def _codex_available() -> bool:
@@ -267,6 +275,7 @@ def generate_suggested_replies(reviews: list[dict], feedback: dict[str, str] | N
     prompt = PROMPT_TEMPLATE.format(
         limit=MAX_SUGGESTED_REPLY_LENGTH,
         output=OUTPUT_FILENAME,
+        app_description=_app_description_block(),
         payload=json.dumps(payload, ensure_ascii=False, indent=2),
     )
     data = _run_codex_json(
@@ -315,6 +324,7 @@ def judge_replies(items: list[dict]) -> dict[str, dict]:
     prompt = JUDGE_PROMPT_TEMPLATE.format(
         limit=MAX_SUGGESTED_REPLY_LENGTH,
         output=JUDGE_OUTPUT_FILENAME,
+        app_description=_app_description_block(),
         payload=json.dumps(payload, ensure_ascii=False, indent=2),
     )
     data = _run_codex_json(
@@ -345,30 +355,43 @@ def reply_is_safe_to_autosend(reply: str) -> bool:
     return not _UNSAFE_AUTOSEND_RE.search(reply or "")
 
 
-def vet_for_autosend(items: list[dict], max_attempts: int = VET_MAX_ATTEMPTS) -> dict[str, str]:
-    """Judge → (regenerate with the critique) → re-judge, up to ``max_attempts``,
-    returning only the replies approved for unattended auto-send: ``{id: reply}``.
+def vet_for_autosend(items: list[dict], max_attempts: int = VET_MAX_ATTEMPTS) -> dict[str, dict]:
+    """Judge → (regenerate with the critique) → re-judge, up to ``max_attempts``.
+
+    Returns a per-candidate OUTCOME so the dashboard can explain each decision::
+
+        {id: {"approved": bool, "reply": str|None, "attempts": int, "reason": str}}
+
+    ``approved`` means safe to auto-send (``reply`` carries the final text then;
+    ``attempts`` = how many judge rounds it took). A hold has ``approved=False``,
+    ``reply=None`` and a human-readable ``reason``. ``approved_replies`` extracts
+    the ``{id: reply}`` send set.
 
     ``items`` are the rich generation items ``{"id", "platform", "rating",
     "title", "body", "examples", "reply"}`` — the current draft is in ``reply``.
     A reply is approved only when the judge PASSes it AND it clears the
     deterministic ``reply_is_safe_to_autosend`` guard. On FAIL it is regenerated
     with the judge's violations fed back (reusing ``generate_suggested_replies``
-    so the revision keeps the RAG voice); still failing after the cap, or tripping
-    the guard, or during a Codex/judge outage → held (omitted here, so it stays a
-    dashboard draft for a human). Fail safe: this approves nothing it is unsure of.
+    so the revision keeps the RAG voice); still failing after the cap, tripping
+    the guard, or a Codex/judge outage → held. Fail safe: approves nothing unsure.
     """
-    attempts = max(1, max_attempts)
+    attempts_cap = max(1, max_attempts)
     pending = {
         str(item["id"]): dict(item)
         for item in items
         if item.get("id") and (item.get("reply") or "").strip()
     }
     candidate_count = len(pending)
-    approved: dict[str, str] = {}
-    for attempt in range(attempts):
+    results: dict[str, dict] = {}
+
+    def _hold(review_id: str, attempts: int, reason: str) -> None:
+        results[review_id] = {"approved": False, "reply": None, "attempts": attempts, "reason": reason}
+
+    for attempt in range(attempts_cap):
         if not pending:
             break
+        n = attempt + 1
+        last = attempt == attempts_cap - 1
         verdicts = judge_replies(list(pending.values()))
         feedback: dict[str, str] = {}
         for review_id in list(pending):
@@ -376,28 +399,46 @@ def vet_for_autosend(items: list[dict], max_attempts: int = VET_MAX_ATTEMPTS) ->
             verdict = verdicts.get(review_id)
             if verdict is None:
                 # Judge returned nothing for this id (or Codex is down) → hold.
+                _hold(review_id, n, "the automated reviewer was unavailable, so the reply was held")
                 del pending[review_id]
             elif verdict["ok"]:
                 if reply_is_safe_to_autosend(reply):
-                    approved[review_id] = reply
-                # Passed the judge but tripped the deterministic guard → hold.
+                    results[review_id] = {"approved": True, "reply": reply, "attempts": n, "reason": ""}
+                else:
+                    _hold(review_id, n, "held for safety — the reply mentioned money, a promise, or a date")
+                del pending[review_id]
+            elif last:
+                detail = "; ".join(verdict["violations"])
+                _hold(review_id, n, f"the automated reviewer did not approve the reply after {n} attempt(s)"
+                      + (f": {detail}" if detail else ""))
                 del pending[review_id]
             else:
-                feedback[review_id] = "; ".join(verdict["violations"]) or "The reply did not pass review."
-        # pending now holds only the FAIL items. Stop if none, or out of attempts.
-        if not feedback or attempt == attempts - 1:
+                feedback[review_id] = "; ".join(verdict["violations"]) or "the reply did not pass review"
+        # pending now holds only the FAIL items to regenerate; stop if none left.
+        if not feedback:
             break
         revised = generate_suggested_replies(list(pending.values()), feedback=feedback)
         for review_id in list(pending):
             if revised.get(review_id):
                 pending[review_id]["reply"] = revised[review_id]
             else:
-                del pending[review_id]  # regeneration produced nothing → hold
+                _hold(review_id, attempt + 1, "could not produce a revised reply that passes review")
+                del pending[review_id]
+    # Defensive: anything still pending (shouldn't happen) is held.
+    for review_id in list(pending):
+        _hold(review_id, attempts_cap, "held after the maximum number of review attempts")
+
+    approved_count = sum(1 for result in results.values() if result["approved"])
     if candidate_count:
         LOG.info(
             "Auto-send vetting: %d candidate(s) → %d approved, %d held for a human",
             candidate_count,
-            len(approved),
-            candidate_count - len(approved),
+            approved_count,
+            candidate_count - approved_count,
         )
-    return approved
+    return results
+
+
+def approved_replies(results: dict[str, dict]) -> dict[str, str]:
+    """{id: reply} for the approved outcomes — the set that may be auto-sent."""
+    return {rid: r["reply"] for rid, r in results.items() if r.get("approved") and r.get("reply")}

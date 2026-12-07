@@ -125,7 +125,7 @@ class SnapshotTests(unittest.TestCase):
         with patch("common.corpus._get_table", return_value=None):
             self.assertEqual(corpus.export_rows(), [])
 
-    def test_export_rows_selects_snapshot_columns_including_vector(self):
+    def test_export_rows_selects_snapshot_columns_without_vector(self):
         class _FakeArrow:
             column_names = ["key", "vector", "review", "reply", "app", "type",
                             "store", "rating", "lang", "created_at", "model", "_distance"]
@@ -138,16 +138,17 @@ class SnapshotTests(unittest.TestCase):
                 return self
 
             def to_pylist(self):
-                return [{"key": "k1", "review": "r", "reply": "p", "vector": [0.1, 0.2]}]
+                return [{"key": "k1", "review": "r", "reply": "p", "type": "flight"}]
 
         arrow = _FakeArrow()
         table = Mock()
         table.to_arrow.return_value = arrow
         with patch("common.corpus._get_table", return_value=table):
             rows = corpus.export_rows()
-        self.assertIn("vector", arrow.selected)  # the embedding IS exported now
-        self.assertNotIn("_distance", arrow.selected)  # but non-snapshot columns are not
-        self.assertEqual(rows[0]["vector"], [0.1, 0.2])
+        self.assertNotIn("vector", arrow.selected)  # the embedding is NOT exported
+        self.assertIn("type", arrow.selected)  # but type is shown in the viewer
+        self.assertNotIn("_distance", arrow.selected)  # non-snapshot columns excluded
+        self.assertEqual(rows[0]["key"], "k1")
 
     def test_publish_snapshot_writes_sorted_payload_to_the_data_prefix(self):
         rows = [

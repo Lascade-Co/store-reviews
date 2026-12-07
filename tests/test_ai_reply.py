@@ -55,6 +55,36 @@ class GenerateSuggestedRepliesTests(unittest.TestCase):
         self.assertEqual(cmd[:2], ["codex", "exec"])
         self.assertIn("--sandbox", cmd)
 
+    def _capture_prompt(self, env):
+        captured = {}
+
+        def fake_run(cmd, **kwargs):
+            captured["prompt"] = kwargs["input"]
+            with open(os.path.join(kwargs["cwd"], "suggested_replies.json"), "w", encoding="utf-8") as fh:
+                json.dump({"r1": "ok", "r2": "ok"}, fh)
+
+            class R:
+                pass
+
+            return R()
+
+        with patch.object(ai_reply, "_codex_available", return_value=True), patch.dict(
+            os.environ, env
+        ), patch("common.ai_reply.subprocess.run", side_effect=fake_run):
+            generate_suggested_replies(REVIEWS)
+        return captured["prompt"]
+
+    def test_app_description_included_when_app_features_set(self):
+        prompt = self._capture_prompt({"APP_FEATURES": "Compares flight prices across many airlines."})
+        self.assertIn("ABOUT THIS APP", prompt)
+        self.assertIn("Compares flight prices across many airlines.", prompt)
+        self.assertIn("aggregator", prompt.lower())  # company context is present too
+
+    def test_app_description_omitted_when_app_features_empty(self):
+        prompt = self._capture_prompt({"APP_FEATURES": ""})
+        self.assertNotIn("ABOUT THIS APP", prompt)
+        self.assertIn("aggregator", prompt.lower())  # company context still present
+
     def test_dict_wrapped_reply_is_tolerated(self):
         def fake_run(cmd, **kwargs):
             with open(os.path.join(kwargs["cwd"], "suggested_replies.json"), "w", encoding="utf-8") as fh:
@@ -246,8 +276,10 @@ class VetForAutosendTests(unittest.TestCase):
     def test_pass_first_try_is_approved_without_regenerating(self):
         with patch.object(ai_reply, "judge_replies", return_value={"r1": {"ok": True, "violations": []}}) as judge, \
              patch.object(ai_reply, "generate_suggested_replies") as regen:
-            approved = ai_reply.vet_for_autosend(self._items("Thanks!"))
-        self.assertEqual(approved, {"r1": "Thanks!"})
+            results = ai_reply.vet_for_autosend(self._items("Thanks!"))
+        self.assertEqual(ai_reply.approved_replies(results), {"r1": "Thanks!"})
+        self.assertEqual(results["r1"]["attempts"], 1)
+        self.assertTrue(results["r1"]["approved"])
         judge.assert_called_once()
         regen.assert_not_called()
 
@@ -259,8 +291,9 @@ class VetForAutosendTests(unittest.TestCase):
         with patch.object(ai_reply, "judge_replies", judge), \
              patch.object(ai_reply, "generate_suggested_replies",
                           return_value={"r1": "Specific, better reply."}) as regen:
-            approved = ai_reply.vet_for_autosend(self._items("Generic."), max_attempts=3)
-        self.assertEqual(approved, {"r1": "Specific, better reply."})
+            results = ai_reply.vet_for_autosend(self._items("Generic."), max_attempts=3)
+        self.assertEqual(ai_reply.approved_replies(results), {"r1": "Specific, better reply."})
+        self.assertEqual(results["r1"]["attempts"], 2)  # approved on the 2nd round
         self.assertEqual(judge.call_count, 2)
         regen.assert_called_once()
         self.assertIn("r1", regen.call_args.kwargs["feedback"])  # critique was fed back
@@ -268,19 +301,27 @@ class VetForAutosendTests(unittest.TestCase):
     def test_still_failing_after_cap_is_held(self):
         with patch.object(ai_reply, "judge_replies", return_value={"r1": {"ok": False, "violations": ["bad"]}}), \
              patch.object(ai_reply, "generate_suggested_replies", return_value={"r1": "still bad"}):
-            self.assertEqual(ai_reply.vet_for_autosend(self._items("bad"), max_attempts=2), {})
+            results = ai_reply.vet_for_autosend(self._items("bad"), max_attempts=2)
+        self.assertEqual(ai_reply.approved_replies(results), {})
+        self.assertFalse(results["r1"]["approved"])
+        self.assertEqual(results["r1"]["attempts"], 2)
+        self.assertIn("did not approve", results["r1"]["reason"])
 
     def test_judge_outage_approves_nothing(self):
         with patch.object(ai_reply, "judge_replies", return_value={}), \
              patch.object(ai_reply, "generate_suggested_replies") as regen:
-            self.assertEqual(ai_reply.vet_for_autosend(self._items("Thanks!")), {})
+            results = ai_reply.vet_for_autosend(self._items("Thanks!"))
             regen.assert_not_called()
+        self.assertEqual(ai_reply.approved_replies(results), {})
+        self.assertIn("unavailable", results["r1"]["reason"])
 
     def test_judge_pass_but_unsafe_keyword_is_held(self):
         with patch.object(ai_reply, "judge_replies", return_value={"r1": {"ok": True, "violations": []}}), \
              patch.object(ai_reply, "generate_suggested_replies") as regen:
-            self.assertEqual(ai_reply.vet_for_autosend(self._items("We will refund you.")), {})
+            results = ai_reply.vet_for_autosend(self._items("We will refund you."))
             regen.assert_not_called()
+        self.assertEqual(ai_reply.approved_replies(results), {})
+        self.assertIn("safety", results["r1"]["reason"])
 
 
 class ModelSelectionTests(unittest.TestCase):
