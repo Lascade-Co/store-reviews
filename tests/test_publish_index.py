@@ -56,8 +56,8 @@ class MainNotifiesOnceTests(unittest.TestCase):
             "sky": summary("R9", 0, 0, "Skyscanner"),
         }
         with patch.object(publish_index, "_load_apps", return_value=APPS), patch.object(
-            publish_index, "build_index", return_value={}
-        ), patch.object(publish_index, "upload_index"), patch.object(
+            publish_index, "rebuild_index_atomically"
+        ), patch.object(
             publish_index.publish, "download_run_summary", side_effect=lambda code: files.get(code)
         ), patch.object(
             publish_index.publish, "notify_slack"

@@ -12,6 +12,7 @@ matrix is never silently built from stale data.
 import json
 import logging
 import os
+import time
 
 from common import app_registry
 from common.utils import write_github_output
@@ -24,14 +25,31 @@ LOG = logging.getLogger(__name__)
 # app description fed into the reply-generation + judge prompts.
 _MATRIX_FIELDS = ("appcode", "appname", "infisical_slug", "type", "autoreply", "features")
 
+# A dashboard-triggered baseline sync for a just-added app may start BEFORE the
+# app-registry workflow has finished writing apps.json, so a manual single-app
+# resolve polls briefly for the appcode to appear (~60s) before giving up.
+_POLL_ATTEMPTS = 7
+_POLL_DELAY_SECONDS = 10
+
+
+def _resolve_single(appcode: str) -> dict | None:
+    for attempt in range(1, _POLL_ATTEMPTS + 1):
+        app = app_registry.find_app(appcode)
+        if app is not None:
+            return app
+        if attempt < _POLL_ATTEMPTS:
+            LOG.info("App %r not in the registry yet; waiting for it (attempt %d/%d)", appcode, attempt, _POLL_ATTEMPTS)
+            time.sleep(_POLL_DELAY_SECONDS)
+    return None
+
 
 def main() -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     manual = os.environ.get("MANUAL_APP_CODE", "").strip()
     if manual:
-        app = app_registry.find_app(manual)
+        app = _resolve_single(manual)
         if app is None:
-            LOG.error("No app in the registry has appcode %r", manual)
+            LOG.error("No app in the registry has appcode %r (after polling)", manual)
             return 1
         apps = [app]
     else:

@@ -155,9 +155,13 @@ function PlatformLabel({ platform }: { platform: Review["platform"] }) {
 export default function App({
   onViewCorpus,
   onManageApps,
+  refreshSignal,
 }: {
   onViewCorpus: () => void
   onManageApps: () => void
+  // Bumped by the parent (e.g. after returning from "Manage apps") to re-load the
+  // rail from the index so registry changes (delete/add/pause) show up.
+  refreshSignal: number
 }) {
   const initialApp = useMemo(appCodeFromUrl, [])
 
@@ -255,33 +259,54 @@ export default function App({
     [refreshBadge],
   )
 
-  // Load the index once; pick the first app with pending reviews (or the first
-  // app) when none was carried in ?app=.
-  useEffect(() => {
-    void (async () => {
-      setIndexLoading(true)
-      try {
-        const idx = await fetchIndex()
-        if (idx) {
-          const sorted = [...idx.apps].sort((a, b) => b.pending - a.pending)
-          // Merge, don't replace: a direct ?app= open can add its app to the rail
-          // (via refreshBadge) before the index resolves. Blindly setting the index
-          // would drop that app, so keep any entry the index doesn't list.
+  // Load the dashboard index (the left rail). On the INITIAL load it picks a
+  // selected app and preserves a ?app= deep-link not yet in the index. On a later
+  // REFRESH (after a registry change) the index is authoritative, so the rail is
+  // replaced — deleted apps drop off, and the selection moves if it's gone.
+  const loadIndex = useCallback(async (initial: boolean) => {
+    setIndexLoading(true)
+    try {
+      const idx = await fetchIndex()
+      if (idx) {
+        const sorted = [...idx.apps].sort((a, b) => b.pending - a.pending)
+        if (initial) {
           setApps((prev) => {
             const indexed = new Set(sorted.map((a) => a.appcode))
             const extras = prev.filter((a) => !indexed.has(a.appcode))
             return [...sorted, ...extras]
           })
           setSelected((prev) => prev || sorted.find((a) => a.pending > 0)?.appcode || sorted[0]?.appcode || "")
+        } else {
+          setApps(sorted)
+          setSelected((prev) => (sorted.some((a) => a.appcode === prev) ? prev : sorted[0]?.appcode ?? ""))
         }
-      } catch (err) {
-        console.error("[index] load failed:", err)
-        setIndexError(err instanceof Error ? err.message : String(err))
-      } finally {
-        setIndexLoading(false)
+      } else if (!initial) {
+        setApps([]) // index absent (e.g. every app deleted) → clear the rail
+        setSelected("")
       }
-    })()
+    } catch (err) {
+      console.error("[index] load failed:", err)
+      setIndexError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setIndexLoading(false)
+    }
   }, [])
+
+  useEffect(() => {
+    void loadIndex(true)
+  }, [loadIndex])
+
+  // Re-load the rail when the parent bumps refreshSignal (returning from "Manage
+  // apps"). The registry change lands on index.json ~1 min later (via the
+  // workflow), so refetch now AND poll a few times to catch the rebuilt index
+  // without needing a page reload.
+  useEffect(() => {
+    if (refreshSignal <= 0) return
+    void loadIndex(false)
+    const timers = [30, 60, 90].map((s) => window.setTimeout(() => void loadIndex(false), s * 1000))
+    return () => timers.forEach((t) => window.clearTimeout(t))
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [refreshSignal])
 
   // Whenever the selected app changes: reflect it in the URL and lazy-load it.
   useEffect(() => {

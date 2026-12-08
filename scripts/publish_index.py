@@ -21,9 +21,11 @@ than dropped, so the rail always shows the full app roster.
 
 import logging
 import os
+import random
+import time
 
 from common import app_registry, publish
-from common.state_manager import now_iso
+from common.state_manager import _is_missing, _is_precondition_failed, now_iso
 
 
 LOG = logging.getLogger(__name__)
@@ -74,9 +76,46 @@ def build_index(apps: list[dict]) -> dict:
     return {"generated_at": now_iso(), "apps": summaries}
 
 
-def upload_index(index: dict) -> None:
-    publish.put_json(_index_key(), index)  # same content-type + no-cache as the per-app files
-    LOG.info("Published dashboard index with %d app(s)", len(index.get("apps", [])))
+def rebuild_index_atomically(max_attempts: int = 8, apps_hint: list | None = None) -> None:
+    """Rebuild and publish index.json from the registry with ETag optimistic
+    concurrency.
+
+    Parallel registry ops (and this job) can all write index.json; an
+    unconditional PUT could let a STALER rebuild land last and show a deleted app.
+    Reading the index's ETag and conditional-putting — rebuilding from the
+    FRESHEST ``apps.json`` on a conflict — guarantees the last successful write
+    reflects the latest roster. ``apps_hint`` lets the caller reuse an apps list it
+    already loaded for the FIRST attempt (a retry always re-reads fresh).
+    """
+    client = publish._r2_client()
+    bucket = publish._require_env("R2_BUCKET")
+    key = _index_key()
+    for attempt in range(1, max_attempts + 1):
+        try:
+            current = client.get_object(Bucket=bucket, Key=key)
+            etag = current.get("ETag")
+        except Exception as exc:
+            if not _is_missing(exc):
+                raise
+            etag = None  # index.json doesn't exist yet → create it
+        apps = apps_hint if (attempt == 1 and apps_hint is not None) else app_registry.all_apps()
+        index = build_index(apps)
+        body = publish.encode_payload(index).encode("utf-8")
+        cond = {"IfMatch": etag} if etag else {"IfNoneMatch": "*"}
+        try:
+            client.put_object(
+                Bucket=bucket, Key=key, Body=body,
+                ContentType="application/json; charset=utf-8", CacheControl="no-cache", **cond,
+            )
+            LOG.info("Published dashboard index with %d app(s)", len(index.get("apps", [])))
+            return
+        except Exception as exc:
+            if not (_is_precondition_failed(exc) or (_is_missing(exc) and etag)):
+                raise
+            LOG.info("index.json changed under us; rebuilding and retrying (attempt %d/%d)", attempt, max_attempts)
+            if attempt < max_attempts:
+                time.sleep(random.uniform(0.1, 0.4) * attempt)
+    raise RuntimeError(f"Could not publish {INDEX_FILENAME} after {max_attempts} attempts")
 
 
 def _aggregate_run(apps: list[dict], run_id: str) -> tuple[int, int, list[str]]:
@@ -109,7 +148,7 @@ def main() -> None:
     apps = _load_apps()
     if not apps:
         LOG.warning("No apps in apps.json; writing an empty index")
-    upload_index(build_index(apps))
+    rebuild_index_atomically(apps_hint=apps)  # reuse the load above for the first build
     # After the index is published, aggregate every app's per-run summary into one
     # combined Slack message (fires only when new reviews arrived this run).
     run_id = os.environ.get("GITHUB_RUN_ID", "").strip()

@@ -339,17 +339,27 @@ contributed is kept either way.
 
 ## Step 4 — First Run and Verification
 
-1. Run it manually without waiting for the cron: `store-reviews` → **Actions → Review Sync (Central)
-   → Run workflow**, and set **app_code** to your app's `appcode` (leave it empty to sync every active
-   app in the registry).
-2. Watch the run in `store-reviews` → Actions. Expect:
+**Adding a new app auto-triggers its baseline.** On a successful **add**, the dashboard also dispatches
+a `Review Sync` run for just that appcode, so the app records its existing reviews as "seen" within a
+minute — you don't wait for the 2 AM cron. From the next scheduled run it collects new reviews normally.
+(Only for a *newly added* app, not edits; best-effort — if the dispatch fails, the app still baselines
+on the next cron.) `set-matrix` polls `apps.json` for ~60s, so this sync can start before the
+app-registry run has finished writing the app. (It's dispatched from the browser, not the workflow,
+because minting a token to dispatch from inside the workflow would need a third-party-action secret
+`with:`, which the sealed-output policy forbids.)
+
+To baseline manually (or re-run) without waiting: `store-reviews` → **Actions → Review Sync (Central)
+→ Run workflow**, and set **app_code** to your app's `appcode` (leave it empty to sync every active
+app in the registry).
+
+1. Watch the run in `store-reviews` → Actions. Expect:
    - **Fetch review secrets from Infisical** turns the `/reviews` keys into environment variables.
    - **Sync Reviews and Publish Dashboard Data** runs. On this **first (baseline) run it records
      existing reviews as seen and publishes none** — later runs pick up only reviews that arrive after
      connection, generate suggestions, and upload `<appcode>.json` to R2.
    - State is **written to R2** under `<R2_DATA_PREFIX>/state/<appcode>/` automatically (no git commit).
      No Slack message is sent on the baseline run, since no new reviews are published.
-3. Confirm the run succeeded. The dashboard for a freshly connected app shows **no reviews** until new
+2. Confirm the run succeeded. The dashboard for a freshly connected app shows **no reviews** until new
    ones arrive — that is expected. When the first new review comes in, the next run posts the combined
    Slack notification and it appears on the dashboard, where you click **Reply** (the first time asks
    for a token, see [GitHub Token](#github-token)).

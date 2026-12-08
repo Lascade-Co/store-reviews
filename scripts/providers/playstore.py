@@ -353,9 +353,11 @@ def _suggest_batch(new_reviews: list[dict]) -> dict[str, str]:
     return generate_suggested_replies(items)
 
 
-def _vet_autosend(drafts: dict[str, str]) -> dict[str, str]:
-    """Approve drafts safe to auto-send (judge + regenerate loop). Reuses the
-    cached generation items so the judge/regeneration needs no second retrieval."""
+def _vet_autosend(drafts: dict[str, str]) -> dict[str, dict]:
+    """Vet drafts for auto-send (judge + regenerate loop). Returns the per-id
+    OUTCOME map ``{id: {approved, reply, attempts, reason}}`` from
+    ``vet_for_autosend`` — not a flat ``{id: text}``. Reuses the cached generation
+    items so the judge/regeneration needs no second retrieval."""
     items = [dict(_BATCH_ITEMS[rid], reply=text) for rid, text in drafts.items() if rid in _BATCH_ITEMS]
     return vet_for_autosend(items)
 

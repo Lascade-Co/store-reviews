@@ -7,6 +7,7 @@ import {
   dispatchAppDelete,
   dispatchAppStatus,
   dispatchAppUpsert,
+  dispatchBaselineSync,
   getToken,
   type AppInput,
 } from "@/lib/github"
@@ -151,15 +152,32 @@ export default function AppsManager({ onBack }: { onBack: () => void }) {
     setSubmitting(true)
     await withAuth(async () => {
       await dispatchAppUpsert(payload)
+      if (!editing) {
+        // Baseline the new app now: dispatch its first review sync (set-matrix
+        // polls apps.json, so this can fire before the registry write lands).
+        // Best-effort — it also baselines on the next cron if this doesn't run.
+        try {
+          await dispatchBaselineSync(payload.appcode)
+        } catch (err) {
+          console.warn("[apps] baseline sync dispatch failed (app still baselines on next cron)", err)
+        }
+      }
       toast.add({
         title: editing ? `Saving ${payload.appcode}` : `Adding ${payload.appcode}`,
-        description: "Writing the registry on R2 (~1 minute). It will sync on the next run.",
+        description: editing
+          ? "Updating the registry on R2 (~1 minute)."
+          : "Adding to the registry and baselining it now (~1 minute). New reviews then show from the next scheduled sync.",
       })
       // Optimistic: reflect the change locally so the list is immediately useful.
+      // On an EDIT keep the existing status — the server preserves it (the edit
+      // form never sends status), so forcing "active" would wrongly un-pause a
+      // paused app in the UI. Only a brand-new app defaults to active.
       setApps((prev) => {
-        const next: AppConfig = { ...payload, status: "active" }
         const exists = prev.some((a) => a.appcode === payload.appcode)
-        return exists ? prev.map((a) => (a.appcode === payload.appcode ? { ...a, ...next } : a)) : [...prev, next]
+        if (exists) {
+          return prev.map((a) => (a.appcode === payload.appcode ? { ...a, ...payload } : a))
+        }
+        return [...prev, { ...payload, status: "active" }]
       })
       setRegistryReady(true)
       resetForm()

@@ -58,6 +58,21 @@ class RouterTests(unittest.TestCase):
         with patch.dict(os.environ, {"REGISTRY_ACTION": "nope"}):
             self.assertEqual(app_registry_action.main(), 2)
 
+    def test_main_refreshes_index_after_success(self):
+        with patch.object(app_registry_action, "run_delete", return_value=0) as rd, patch.object(
+            app_registry_action, "_refresh_index"
+        ) as refresh, patch.dict(os.environ, {"REGISTRY_ACTION": "delete", "APP_CODE": "demo"}):
+            self.assertEqual(app_registry_action.main(), 0)
+        rd.assert_called_once()
+        refresh.assert_called_once()  # index.json rebuilt so the home rail updates
+
+    def test_main_skips_index_refresh_on_failure(self):
+        with patch.object(app_registry_action, "run_delete", return_value=1), patch.object(
+            app_registry_action, "_refresh_index"
+        ) as refresh, patch.dict(os.environ, {"REGISTRY_ACTION": "delete", "APP_CODE": "demo"}):
+            self.assertEqual(app_registry_action.main(), 1)
+        refresh.assert_not_called()
+
 
 def _run_capturing_output(fn, env):
     """Run a resolver with GITHUB_OUTPUT pointed at a temp file; return its lines."""
@@ -92,9 +107,27 @@ class ResolveMatrixTests(unittest.TestCase):
         self.assertIn('"appcode": "demo"', out)
 
     def test_manual_missing_app_fails(self):
-        with patch.object(resolve_matrix.app_registry, "find_app", return_value=None):
+        # Polls (then fails) when the app never appears — patch sleep so it's instant.
+        with patch.object(resolve_matrix.app_registry, "find_app", return_value=None), patch.object(
+            resolve_matrix.time, "sleep"
+        ):
             rc, _ = _run_capturing_output(resolve_matrix.main, {"MANUAL_APP_CODE": "ghost"})
         self.assertEqual(rc, 1)
+
+    def test_manual_resolves_after_polling(self):
+        # Appears on the 2nd poll (dashboard triggered before apps.json was written).
+        calls = {"n": 0}
+
+        def flaky_find(_code):
+            calls["n"] += 1
+            return APP if calls["n"] >= 2 else None
+
+        with patch.object(resolve_matrix.app_registry, "find_app", side_effect=flaky_find), patch.object(
+            resolve_matrix.time, "sleep"
+        ):
+            rc, out = _run_capturing_output(resolve_matrix.main, {"MANUAL_APP_CODE": "demo"})
+        self.assertEqual(rc, 0)
+        self.assertIn('"appcode": "demo"', out)
 
 
 class ResolveAppTests(unittest.TestCase):

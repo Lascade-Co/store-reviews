@@ -50,11 +50,12 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: read
-    # One writer at a time for apps.json — the ETag put already makes concurrent
-    # writes safe, this just avoids needless retries.
-    concurrency:
-      group: app-registry
-      cancel-in-progress: false
+    # NO concurrency group on purpose. A shared group makes GitHub cancel
+    # superseded QUEUED runs, so firing several registry ops quickly (e.g. delete
+    # a few apps in a row) would silently drop all but the latest. Each op instead
+    # runs independently; concurrent apps.json writes are reconciled by the ETag
+    # conditional put + reload-and-re-apply in common.app_registry.mutate(), so no
+    # operation is lost.
     steps:
       - name: Seal job output
         uses: Lascade-Co/actions/actions/seal@seal-v1
@@ -82,5 +83,10 @@ jobs:
           R2_BUCKET: ${{ secrets.R2_BUCKET }}
           R2_DATA_PREFIX: ${{ secrets.R2_DATA_PREFIX }}
         run: python scripts/app_registry_action.py
+      # Baselining a newly-added app is triggered from the DASHBOARD (it dispatches
+      # review-sync for the appcode after a successful add). We can't dispatch it
+      # here: minting a token for `gh workflow run` needs a third-party action with
+      # a secret `with:`, which the sealed-output policy forbids. resolve_matrix
+      # polls apps.json so that dashboard-triggered sync waits for this write.
       - if: always()
         uses: Lascade-Co/actions/actions/seal-upload@seal-v1

@@ -154,7 +154,7 @@ class LoadAppsConflictTests(unittest.TestCase):
             app_registry, "_put", flaky_put
         ), patch.object(app_registry, "_is_precondition_failed", return_value=True), patch.object(
             app_registry, "_is_missing", return_value=False
-        ):
+        ), patch.object(app_registry.time, "sleep"):  # skip the real backoff delay
             app_registry.upsert_app({"appcode": "demo", "appname": "D", "infisical_slug": "s", "type": "flight"})
 
         self.assertEqual(calls["n"], 2)  # retried once

@@ -25,13 +25,18 @@ from git to R2.
 import json
 import logging
 import os
+import random
+import time
 from datetime import datetime, timezone
 
 
 LOG = logging.getLogger(__name__)
 
 STATE_VERSION = 2
-_MAX_SAVE_ATTEMPTS = 6
+# Concurrent single replies (different review_id groups) can write the same
+# state object at once, so the ETag reload-and-retry needs a generous cap +
+# jittered backoff to keep a burst from livelocking (mirrors app_registry.mutate).
+_MAX_SAVE_ATTEMPTS = 8
 
 # ETag of each state object as last read/written, keyed by R2 key, so save_state
 # can do a conditional put without re-reading on the common (no-conflict) path.
@@ -245,6 +250,10 @@ def _save_with_retry(provider: str, state: dict, before_put=None) -> None:
                 "State %s changed under us; merged and retrying (attempt %d/%d)",
                 key, attempt, _MAX_SAVE_ATTEMPTS,
             )
+            # Jittered backoff so a burst of parallel writers serialize instead of
+            # colliding on the ETag every retry.
+            if attempt < _MAX_SAVE_ATTEMPTS:
+                time.sleep(random.uniform(0.1, 0.4) * attempt)
 
     raise RuntimeError(f"Could not persist state {key} after {_MAX_SAVE_ATTEMPTS} attempts")
 
