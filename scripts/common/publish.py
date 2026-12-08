@@ -26,14 +26,22 @@ def _require_env(name: str) -> str:
     return value
 
 
+# Lazy singleton: boto3 clients are thread-safe and meant to be reused, so with
+# state now on R2 (many ops per run) we build + connect once, not per operation.
+_R2_CLIENT = None
+
+
 def _r2_client():
     # R2 speaks the S3 API; boto3 is the supported client. Imported lazily so
     # the test suite and Slack-mode runs never need boto3 installed.
+    global _R2_CLIENT
+    if _R2_CLIENT is not None:
+        return _R2_CLIENT
     import boto3
     from botocore.config import Config
 
     account_id = _require_env("R2_ACCOUNT_ID")
-    return boto3.client(
+    _R2_CLIENT = boto3.client(
         "s3",
         endpoint_url=f"https://{account_id}.r2.cloudflarestorage.com",
         aws_access_key_id=_require_env("R2_ACCESS_KEY_ID"),
@@ -46,6 +54,7 @@ def _r2_client():
             response_checksum_validation="when_required",
         ),
     )
+    return _R2_CLIENT
 
 
 def _object_key(app_code: str) -> str:

@@ -72,7 +72,9 @@ def build_index(apps: list[dict]) -> dict:
             }
         )
     # Most-pending first: the rail shows what needs attention at the top.
-    summaries.sort(key=lambda item: item.get("pending", 0), reverse=True)
+    # Most-pending first (apps with new reviews on top); among equal counts, the
+    # most recently updated app ranks higher.
+    summaries.sort(key=lambda item: (item.get("pending", 0), item.get("updated_at") or ""), reverse=True)
     return {"generated_at": now_iso(), "apps": summaries}
 
 
@@ -120,6 +122,12 @@ def rebuild_index_atomically(max_attempts: int = 8, apps_hint: list | None = Non
 
 def _aggregate_run(apps: list[dict], run_id: str) -> tuple[int, int, list[str]]:
     """Sum THIS run's per-app summaries → (total_new, total_auto, apps_with_new)."""
+    # The run id is what separates this run's summaries from stale leftovers. With
+    # no run id we can't tell them apart, so fail CLOSED (sum nothing, no Slack)
+    # rather than counting every lingering runs/*.json into the combined message.
+    if not run_id:
+        LOG.warning("GITHUB_RUN_ID is empty; skipping run aggregation (not summing stale summaries)")
+        return 0, 0, []
     total_new = 0
     total_auto = 0
     apps_with_new: list[str] = []
@@ -133,7 +141,7 @@ def _aggregate_run(apps: list[dict], run_id: str) -> tuple[int, int, list[str]]:
         # Count only summaries written by THIS run. A job that failed before
         # writing its summary leaves the previous run's file behind (older run
         # id); skipping it keeps stale counts out of the total.
-        if run_id and str(summary.get("run_id", "")).strip() != run_id:
+        if str(summary.get("run_id", "")).strip() != run_id:
             continue
         new = int(summary.get("new", 0) or 0)
         total_new += new

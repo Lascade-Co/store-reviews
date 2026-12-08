@@ -47,6 +47,14 @@ class AggregateRunTests(unittest.TestCase):
         self.assertEqual(total_auto, 1)
         self.assertEqual(apps_with_new, ["Kayak"])
 
+    def test_empty_run_id_fails_closed(self):
+        # No run id → can't separate this run's summaries from stale ones, so sum
+        # nothing (no Slack) instead of counting every leftover.
+        with patch.object(publish_index.publish, "download_run_summary") as dl:
+            result = publish_index._aggregate_run(APPS, "")
+        self.assertEqual(result, (0, 0, []))
+        dl.assert_not_called()
+
 
 class MainNotifiesOnceTests(unittest.TestCase):
     def test_main_posts_one_combined_message(self):

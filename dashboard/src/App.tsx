@@ -268,7 +268,10 @@ export default function App({
     try {
       const idx = await fetchIndex()
       if (idx) {
-        const sorted = [...idx.apps].sort((a, b) => b.pending - a.pending)
+        // Most-pending first (apps with new reviews on top); recency breaks ties.
+        const sorted = [...idx.apps].sort(
+          (a, b) => b.pending - a.pending || (b.updated_at ?? "").localeCompare(a.updated_at ?? ""),
+        )
         if (initial) {
           setApps((prev) => {
             const indexed = new Set(sorted.map((a) => a.appcode))

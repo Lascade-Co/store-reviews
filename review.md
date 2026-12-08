@@ -570,8 +570,10 @@ human. `autoreply: true` does **not** send the draft blindly; it must first clea
 2. **Regenerate on FAIL** — the draft is re-generated **with the judge's violations fed back** (reusing
    the generation path, so it keeps the RAG voice), then re-judged. Up to **`VET_MAX_ATTEMPTS` = 3**
    rounds.
-3. **Deterministic backstop** — even a judge-PASS reply is held if it trips `reply_is_safe_to_autosend`
-   (money, promises, dates), so those always reach a human.
+3. **Deterministic backstop** — even a judge-PASS reply is held if it trips `reply_is_safe_to_autosend`.
+   This is **not** a global safety net (a keyword list can't cover every language) — the multilingual
+   **judge is the real gate** for non-English. The regex only adds a deterministic catch for what's the
+   same in every language — **money** (currency symbols/amounts) — plus English promise/date phrasing.
 4. **Fail safe** — anything still failing after 3 rounds, tripping the guard, or hit by a Codex/judge
    outage is **held** (stays a dashboard draft). The vetter approves nothing it is unsure of; only an
    approved (possibly revised) reply is sent, and that revised text — not the original draft — is what
@@ -728,18 +730,23 @@ you send are published within about a minute, independent of the schedule.
 ## Secrets and environments
 
 All pipeline jobs that use secrets declare **`environment: production`** and read from the production
-environment (repository-level secrets are empty by design).
+environment. Repository-level secrets are empty **except** `CI_APP_CLIENT_ID` / `CI_APP_PRIVATE_KEY`,
+which must be **repository-level** because `dashboard-deploy.yml` calls a reusable workflow and so can't
+declare an environment (see below).
 
 | Secret (central repo, production env) | Purpose |
 |---|---|
 | `INFISICAL_CLIENT_ID` / `INFISICAL_CLIENT_SECRET` / `INFISICAL_DOMAIN` | Fetch each app's `/reviews` secrets from Infisical |
-| `SLACK_BOT_TOKEN` | Shared bot that posts the per-run notification |
+| `SLACK_BOT_TOKEN` | Shared bot that posts the one combined per-run notification |
+| `SLACK_CHANNEL_ID` | The single central channel the combined message is posted to |
 | `CODEX_AUTH_JSON_BASE_64` | Codex auth (org ChatGPT plan) for AI-suggested replies |
 | `R2_ACCOUNT_ID` / `R2_ACCESS_KEY_ID` / `R2_SECRET_ACCESS_KEY` / `R2_BUCKET` / `R2_DATA_PREFIX` | Dashboard data files, state, and the corpus on R2 |
 | `SITE_BASE_URL` | Dashboard base URL used in the Slack notification link |
+| `CI_APP_CLIENT_ID` / `CI_APP_PRIVATE_KEY` *(repository-level)* | GitHub App for the dashboard deploy (`dashboard-deploy.yml`) |
 
 - **Per-app store credentials are not GitHub secrets** — they are fetched at runtime from the app's
-  **Infisical** `/reviews` folder (`APPSTORE_*`, `GOOGLE_PLAY_*`, optional per-app `SLACK_BOT_TOKEN`).
+  **Infisical** `/reviews` folder (`APPSTORE_*`, `GOOGLE_PLAY_*`). Slack is central (one `SLACK_BOT_TOKEN`
+  + `SLACK_CHANNEL_ID` repo/environment secret), not per app.
 - `R2_CORPUS_PREFIX` (default `corpus`) optionally relocates the corpus root.
 - `dashboard-deploy.yml` is a reusable-workflow caller and cannot carry `environment: production`, so
   its `CI_APP_*` secrets must be **repository-level**.

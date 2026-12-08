@@ -125,11 +125,26 @@ Replies to judge (each with the original review and the candidate "reply"):
 # Deterministic backstop AROUND the judge: words that commit us to money, an
 # outcome, or a timeline must never auto-send even if the judge passed them —
 # they go to a human. Blunt on purpose; a false hold is safe, a bad send is not.
+# The deterministic auto-send backstop is NOT a global safety net — a keyword list
+# can never cover every language the apps reply in. The REAL multilingual gate is
+# the LLM judge (it reasons in any language and holds anything doubtful). This
+# regex only adds a deterministic catch for the one thing that looks the SAME in
+# every language — MONEY written with a currency symbol or code — plus common
+# ENGLISH promise/refund/date phrasing (English is the plurality of store reviews)
+# as a cheap bonus. Semantic risks in other languages (a refund promise with no
+# amount, a future-date commitment, …) are the judge's job, not this regex's.
+# Over-matching is safe here: a false match only HOLDS the reply for a human.
 _UNSAFE_AUTOSEND_RE = re.compile(
+    # English promise / refund / date terms.
     r"refund|reimburs|compensat|guarantee|"
     r"we will (?:add|fix|release|launch|resolve|refund|send)|"
     r"(?:next|coming) (?:week|month|release|update)|"
-    r"\$\s?\d|\d+\s?(?:usd|eur|inr|dollar|euro)",
+    # Language-agnostic money: any currency symbol, or a number next to a currency
+    # code / name in EITHER order ("50 USD" and "USD 50", "Rs 500"). Token
+    # boundaries keep codes from matching inside words ("2 audio" ≠ aud).
+    r"[$€£¥₹₩฿₫₪₴₦₱₲₵₸₺₼₾]|"
+    r"\d\s?(?:usd|eur|gbp|jpy|inr|cad|aud|chf|cny|aed|sar|brl|mxn|rub|zar|krw|idr|thb|vnd|php|myr|sgd|hkd|nzd|pln|sek|nok|dkk|rs|dollars?|euros?|pounds?|rupees?)(?![a-z])|"
+    r"(?<![a-z])(?:usd|eur|gbp|jpy|inr|cad|aud|chf|cny|aed|sar|brl|mxn|rub|zar|krw|idr|thb|vnd|php|myr|sgd|hkd|nzd|pln|sek|nok|dkk|rs|dollars?|euros?|pounds?|rupees?)\s?\d",
     re.IGNORECASE,
 )
 

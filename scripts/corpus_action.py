@@ -41,9 +41,12 @@ LOG = logging.getLogger(__name__)
 _FEED_STORE_DEFAULT = "manual"
 
 
-def _feed_key(review: str, type_: str) -> str:
-    """Stable key for a fed pair: re-feeding the same review updates, not dupes."""
-    digest = hashlib.sha1(review.encode("utf-8")).hexdigest()[:12]
+def _feed_key(app: str, review: str, type_: str) -> str:
+    """Stable key for a fed pair, SCOPED TO THE APP: re-feeding the same review for
+    the same app updates (not dupes), but two different apps feeding the same review
+    text never collide — the digest folds in the app (important for typeless apps,
+    whose key would otherwise be just feed____<digest>)."""
+    digest = hashlib.sha1(f"{app}\n{review}".encode("utf-8")).hexdigest()[:12]
     return f"feed__{type_}__{digest}"
 
 
@@ -62,11 +65,14 @@ def feed_records(records, *, embed_fn=embeddings.embed_texts, upsert_fn=corpus.u
         review = (rec.get("review") or "").strip()
         reply = (rec.get("reply") or "").strip()
         app = (rec.get("app") or "").strip()
+        # type may be empty: apps are allowed a blank type (free-form), and
+        # retrieval filters on whatever is stored — so a typeless app's rows must
+        # still be feedable/editable. Only review/reply/app are mandatory.
         type_ = (rec.get("type") or "").strip()
-        if not (review and reply and app and type_):
-            raise ValueError(f"record {index} needs non-empty review, reply, app, and type")
+        if not (review and reply and app):
+            raise ValueError(f"record {index} needs non-empty review, reply, and app")
         obj = {
-            "key": (rec.get("key") or "").strip() or _feed_key(review, type_),
+            "key": (rec.get("key") or "").strip() or _feed_key(app, review, type_),
             "review": review,
             "reply": reply,
             "app": app,

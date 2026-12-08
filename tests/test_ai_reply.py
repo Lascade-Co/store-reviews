@@ -260,10 +260,40 @@ class SafeToAutosendTests(unittest.TestCase):
         ]:
             self.assertFalse(ai_reply.reply_is_safe_to_autosend(unsafe), unsafe)
 
+    def test_flags_money_signals_in_any_language(self):
+        # The deterministic backstop catches language-AGNOSTIC money (currency
+        # symbols / amounts) regardless of the reply's language. (Semantic
+        # refund-words with no amount are the multilingual judge's job, not this
+        # regex's — a keyword list can't cover every language.)
+        for unsafe in [
+            "Le devolveremos 50€ pronto.",            # es + € symbol
+            "We'll send ¥5000 back.",                 # ¥ symbol
+            "払い戻し ₹500 完了。",                     # ₹ symbol (non-Latin script)
+            "Vous recevrez 20 EUR.",                  # amount-first code
+            "You will receive USD 50 as goodwill.",   # code-first
+            "Le devolveremos Rs 500.",                # rupees, code-first
+        ]:
+            self.assertFalse(ai_reply.reply_is_safe_to_autosend(unsafe), unsafe)
+
+    def test_currency_code_substrings_are_not_held(self):
+        # Token boundaries keep currency codes from matching inside ordinary words.
+        for safe in [
+            "Thanks, we fixed 2 audio glitches.",   # 'aud' inside 'audio'
+            "We resolved 3 cadence issues.",         # 'cad' inside 'cadence'
+        ]:
+            self.assertTrue(ai_reply.reply_is_safe_to_autosend(safe), safe)
+
     def test_allows_a_normal_reply(self):
         self.assertTrue(
             ai_reply.reply_is_safe_to_autosend(
                 "Thanks for the feedback! Please contact the provider from your booking email."
+            )
+        )
+
+    def test_allows_a_normal_non_english_reply(self):
+        self.assertTrue(
+            ai_reply.reply_is_safe_to_autosend(
+                "¡Gracias por tu reseña! Nos alegra que la app te resulte clara y útil."
             )
         )
 

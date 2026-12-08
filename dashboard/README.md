@@ -2,7 +2,10 @@
 
 Web UI for the centralised review system (Lascade-Co/store-reviews). Shows each app's pending
 App Store / Google Play reviews from the R2 data file and posts replies by dispatching the
-reply-review workflow.
+reply-review workflow. It also **manages the connected apps** (add / edit / pause / delete — written
+to the R2 app registry via the app-registry workflow; adding an app dispatches its first baseline
+sync) and shows the **RAG corpus** of past review→reply examples (`?view=corpus`). All writes are
+token-gated GitHub workflow dispatches — the browser never holds R2 credentials.
 
 ## Usage
 
@@ -40,8 +43,9 @@ Production defaults are in `src/lib/data.ts` and `src/lib/github.ts`; no build
 secrets are needed. If overrides become necessary, set the trigger's optional
 `project_slug` and `infisical_path` inputs to import build values from Infisical's
 `prod` environment. Keep only browser-safe build values in that folder.
-Optional public build-time overrides are `VITE_DATA_BASE_URL`,
-`VITE_GITHUB_OWNER`, `VITE_GITHUB_REPO`, `VITE_REPLY_WORKFLOW`, and `VITE_REPLY_REF`.
+Optional public build-time overrides are `VITE_DATA_BASE_URL`, `VITE_GITHUB_OWNER`, `VITE_GITHUB_REPO`,
+`VITE_REPLY_WORKFLOW`, `VITE_REGISTRY_WORKFLOW` (app-registry), `VITE_SYNC_WORKFLOW` (review-sync, for
+the add-app baseline), and `VITE_REPLY_REF`.
 The R2 bucket must permit GET from `https://store-reviews-dashboard.pages.dev`.
 The repository secret `SITE_BASE_URL` controls links in future Slack notifications.
 Users must enter their GitHub token again when moving to the new Pages origin.

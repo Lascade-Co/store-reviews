@@ -30,11 +30,11 @@ class FeedRecordsTests(unittest.TestCase):
         self.assertTrue(row["created_at"])  # auto-stamped
         self.assertIn("model", row)
 
-    def test_generated_key_is_stable_for_the_same_review(self):
-        k1 = corpus_action._feed_key("same text", "flight")
-        k2 = corpus_action._feed_key("same text", "flight")
-        self.assertEqual(k1, k2)
-        self.assertNotEqual(k1, corpus_action._feed_key("other text", "flight"))
+    def test_generated_key_is_stable_and_app_scoped(self):
+        k1 = corpus_action._feed_key("A", "same text", "flight")
+        self.assertEqual(k1, corpus_action._feed_key("A", "same text", "flight"))  # stable
+        self.assertNotEqual(k1, corpus_action._feed_key("A", "other text", "flight"))  # review matters
+        self.assertNotEqual(k1, corpus_action._feed_key("B", "same text", "flight"))  # app-scoped (no collision)
 
     def test_explicit_key_store_and_lang_are_respected(self):
         upsert = Mock()
@@ -54,9 +54,20 @@ class FeedRecordsTests(unittest.TestCase):
     def test_missing_required_field_raises(self):
         with self.assertRaises(ValueError):
             corpus_action.feed_records(
-                [{"review": "r", "reply": "y", "app": "A"}],  # no type
+                [{"review": "r", "app": "A", "type": "flight"}],  # no reply
                 embed_fn=Mock(), upsert_fn=Mock(),
             )
+
+    def test_empty_type_is_allowed(self):
+        # Apps may have a blank type (free-form), so a typeless app's rows must
+        # still feed/edit — only review/reply/app are mandatory.
+        upsert = Mock()
+        count = corpus_action.feed_records(
+            [{"review": "r", "reply": "y", "app": "A"}],  # no type
+            embed_fn=Mock(return_value=[[0.1]]), upsert_fn=upsert,
+        )
+        self.assertEqual(count, 1)
+        self.assertEqual(upsert.call_args.args[0]["type"], "")
 
     def test_multiple_records_all_upserted(self):
         upsert = Mock()
