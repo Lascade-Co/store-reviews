@@ -87,13 +87,16 @@ def collect_new_reviews(
 
     Auto-reply: when ``auto_reply_enabled`` (the app opted in via apps.json
     ``autoreply``) and a ``reply_sender(review_id, text)`` callable is supplied,
-    only replies the ``autosend_vetter(drafts) -> {id: approved_text}`` callable
-    returns are sent — the judge-backed vetting loop (see ai_reply.vet_for_autosend)
-    that confirms each draft is safe to send unedited, and may hand back a revised
-    text. Without a vetter nothing auto-sends. The sent reply is recorded like a
-    manual one (``last_sent_reply_hash`` + ``replied_at`` + the reply flag) plus
-    ``auto_replied=True``. A send failure is logged and the review stays pending
-    for a manual reply; an unapproved review keeps its dashboard draft.
+    the ``autosend_vetter(drafts)`` callable is run — the judge-backed vetting loop
+    (see ai_reply.vet_for_autosend). It returns a per-id OUTCOME map
+    ``{id: {"approved": bool, "reply": str|None, "attempts": int, "reason": str}}``;
+    only outcomes with ``approved`` (``reply`` is the final, possibly revised text)
+    are sent, and the outcome is surfaced on the dashboard entry (``vet_outcome`` /
+    ``vet_attempts`` / ``vet_reason``). Without a vetter nothing auto-sends. The
+    sent reply is recorded like a manual one (``last_sent_reply_hash`` +
+    ``replied_at`` + the reply flag) plus ``auto_replied=True``. A send failure is
+    logged and the review stays pending for a manual reply; a held review keeps its
+    dashboard draft.
     """
     if initial_sync:
         # Baseline only: mark every existing review as seen (posted_ids), record

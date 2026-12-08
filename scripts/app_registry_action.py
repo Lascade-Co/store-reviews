@@ -93,19 +93,41 @@ def run_delete(app_code: str) -> int:
     return 0
 
 
+def _refresh_index() -> None:
+    """Rebuild the dashboard index (index.json) from the current registry so the
+    home rail reflects this change NOW, instead of waiting for the next sync's
+    publish-index job. Best-effort: the registry write already succeeded, so an
+    index-refresh failure only logs (the next sync rebuilds it anyway)."""
+    try:
+        from publish_index import rebuild_index_atomically
+
+        rebuild_index_atomically()
+    except Exception:
+        LOG.warning(
+            "Could not refresh the dashboard index after the registry change; "
+            "the home rail will catch up on the next sync",
+            exc_info=True,
+        )
+
+
 def main() -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     action = os.environ.get("REGISTRY_ACTION", "").strip().lower()
     app_code = os.environ.get("APP_CODE", "").strip()
     LOG.info("App-registry action: %s (app_code=%s)", action or "(none)", app_code or "-")
     if action == "upsert":
-        return run_upsert(os.environ.get("PAYLOAD", ""))
-    if action in ("pause", "activate"):
-        return run_status(app_code, "paused" if action == "pause" else "active")
-    if action == "delete":
-        return run_delete(app_code)
-    LOG.error("REGISTRY_ACTION must be one of upsert/pause/activate/delete, got %r", action)
-    return 2
+        rc = run_upsert(os.environ.get("PAYLOAD", ""))
+    elif action in ("pause", "activate"):
+        rc = run_status(app_code, "paused" if action == "pause" else "active")
+    elif action == "delete":
+        rc = run_delete(app_code)
+    else:
+        LOG.error("REGISTRY_ACTION must be one of upsert/pause/activate/delete, got %r", action)
+        return 2
+    # On success, rebuild index.json so the dashboard home updates immediately.
+    if rc == 0:
+        _refresh_index()
+    return rc
 
 
 if __name__ == "__main__":

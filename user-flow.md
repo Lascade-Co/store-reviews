@@ -115,6 +115,8 @@ flowchart TD
   UP --> R2A["apps.json on R2<br/>(source of truth)"]
   ST --> R2A
   PG --> R2A
+  DISP -->|"add only"| NEWSYNC["Dashboard also dispatches<br/>review-sync -f app_code=NEW<br/>(baseline now; set-matrix polls apps.json)"]
+  R2A --> RIDX["rebuild index.json (ETag-atomic) → home rail updates"]
   R2A --> READERS["Read by: set-matrix (active apps),<br/>publish-index (rail), reply resolve"]
   NOTE["Store API keys stay in Infisical<br/>(not self-served from the dashboard)"] -.-> UP
 ```

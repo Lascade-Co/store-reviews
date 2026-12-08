@@ -132,7 +132,8 @@ class R2StateTests(unittest.TestCase):
         )
         # our in-memory state adds yet another field to "mine" and saves:
         mine = {"reviews": {"mine": {"posted_at": "t", "note": "x"}}, "posted_ids": ["mine"]}
-        save_state("appstore", mine)
+        with patch.object(state_manager.time, "sleep"):  # skip the retry backoff delay
+            save_state("appstore", mine)
         persisted = self.r2.load(self.key("appstore"))
         # both reviews survived the race, posted_ids unioned
         self.assertEqual(set(persisted["reviews"]), {"mine", "theirs"})

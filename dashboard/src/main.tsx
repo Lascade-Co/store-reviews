@@ -20,6 +20,9 @@ function currentView(): View {
  * API and we re-read the URL on popstate. */
 function Root() {
   const [view, setView] = useState<View>(currentView)
+  // Bumped when leaving "Manage apps" so the home rail re-loads the index and
+  // reflects any add/delete/pause done there.
+  const [appsRefresh, setAppsRefresh] = useState(0)
   // True only when WE navigated to the corpus from the reviews view this session,
   // so goBack knows the previous history entry is our own reviews page and not
   // some external site (a deep link straight to ?view=corpus leaves this false).
@@ -37,6 +40,8 @@ function Root() {
     setView(target)
   }
   const goBack = () => {
+    // Returning from Manage apps: refresh the home rail from the (rebuilt) index.
+    if (view === "apps") setAppsRefresh((n) => n + 1)
     if (cameFromReviews.current) {
       // Real back restores the previously-selected ?app= — safe, it's our entry.
       cameFromReviews.current = false
@@ -61,7 +66,7 @@ function Root() {
           corpus view, so a per-view Toaster would portal duplicate toasts. */}
       <Toaster />
       <div style={{ display: view === "reviews" ? "contents" : "none" }}>
-        <App onViewCorpus={() => goView("corpus")} onManageApps={() => goView("apps")} />
+        <App onViewCorpus={() => goView("corpus")} onManageApps={() => goView("apps")} refreshSignal={appsRefresh} />
       </div>
       {view === "corpus" && <CorpusView onBack={goBack} />}
       {view === "apps" && <AppsManager onBack={goBack} />}

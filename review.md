@@ -339,17 +339,27 @@ contributed is kept either way.
 
 ## Step 4 — First Run and Verification
 
-1. Run it manually without waiting for the cron: `store-reviews` → **Actions → Review Sync (Central)
-   → Run workflow**, and set **app_code** to your app's `appcode` (leave it empty to sync every active
-   app in the registry).
-2. Watch the run in `store-reviews` → Actions. Expect:
+**Adding a new app auto-triggers its baseline.** On a successful **add**, the dashboard also dispatches
+a `Review Sync` run for just that appcode, so the app records its existing reviews as "seen" within a
+minute — you don't wait for the 2 AM cron. From the next scheduled run it collects new reviews normally.
+(Only for a *newly added* app, not edits; best-effort — if the dispatch fails, the app still baselines
+on the next cron.) `set-matrix` polls `apps.json` for ~60s, so this sync can start before the
+app-registry run has finished writing the app. (It's dispatched from the browser, not the workflow,
+because minting a token to dispatch from inside the workflow would need a third-party-action secret
+`with:`, which the sealed-output policy forbids.)
+
+To baseline manually (or re-run) without waiting: `store-reviews` → **Actions → Review Sync (Central)
+→ Run workflow**, and set **app_code** to your app's `appcode` (leave it empty to sync every active
+app in the registry).
+
+1. Watch the run in `store-reviews` → Actions. Expect:
    - **Fetch review secrets from Infisical** turns the `/reviews` keys into environment variables.
    - **Sync Reviews and Publish Dashboard Data** runs. On this **first (baseline) run it records
      existing reviews as seen and publishes none** — later runs pick up only reviews that arrive after
      connection, generate suggestions, and upload `<appcode>.json` to R2.
    - State is **written to R2** under `<R2_DATA_PREFIX>/state/<appcode>/` automatically (no git commit).
      No Slack message is sent on the baseline run, since no new reviews are published.
-3. Confirm the run succeeded. The dashboard for a freshly connected app shows **no reviews** until new
+2. Confirm the run succeeded. The dashboard for a freshly connected app shows **no reviews** until new
    ones arrive — that is expected. When the first new review comes in, the next run posts the combined
    Slack notification and it appears on the dashboard, where you click **Reply** (the first time asks
    for a token, see [GitHub Token](#github-token)).
@@ -560,8 +570,10 @@ human. `autoreply: true` does **not** send the draft blindly; it must first clea
 2. **Regenerate on FAIL** — the draft is re-generated **with the judge's violations fed back** (reusing
    the generation path, so it keeps the RAG voice), then re-judged. Up to **`VET_MAX_ATTEMPTS` = 3**
    rounds.
-3. **Deterministic backstop** — even a judge-PASS reply is held if it trips `reply_is_safe_to_autosend`
-   (money, promises, dates), so those always reach a human.
+3. **Deterministic backstop** — even a judge-PASS reply is held if it trips `reply_is_safe_to_autosend`.
+   This is **not** a global safety net (a keyword list can't cover every language) — the multilingual
+   **judge is the real gate** for non-English. The regex only adds a deterministic catch for what's the
+   same in every language — **money** (currency symbols/amounts) — plus English promise/date phrasing.
 4. **Fail safe** — anything still failing after 3 rounds, tripping the guard, or hit by a Codex/judge
    outage is **held** (stays a dashboard draft). The vetter approves nothing it is unsure of; only an
    approved (possibly revised) reply is sent, and that revised text — not the original draft — is what
@@ -718,18 +730,23 @@ you send are published within about a minute, independent of the schedule.
 ## Secrets and environments
 
 All pipeline jobs that use secrets declare **`environment: production`** and read from the production
-environment (repository-level secrets are empty by design).
+environment. Repository-level secrets are empty **except** `CI_APP_CLIENT_ID` / `CI_APP_PRIVATE_KEY`,
+which must be **repository-level** because `dashboard-deploy.yml` calls a reusable workflow and so can't
+declare an environment (see below).
 
 | Secret (central repo, production env) | Purpose |
 |---|---|
 | `INFISICAL_CLIENT_ID` / `INFISICAL_CLIENT_SECRET` / `INFISICAL_DOMAIN` | Fetch each app's `/reviews` secrets from Infisical |
-| `SLACK_BOT_TOKEN` | Shared bot that posts the per-run notification |
+| `SLACK_BOT_TOKEN` | Shared bot that posts the one combined per-run notification |
+| `SLACK_CHANNEL_ID` | The single central channel the combined message is posted to |
 | `CODEX_AUTH_JSON_BASE_64` | Codex auth (org ChatGPT plan) for AI-suggested replies |
 | `R2_ACCOUNT_ID` / `R2_ACCESS_KEY_ID` / `R2_SECRET_ACCESS_KEY` / `R2_BUCKET` / `R2_DATA_PREFIX` | Dashboard data files, state, and the corpus on R2 |
 | `SITE_BASE_URL` | Dashboard base URL used in the Slack notification link |
+| `CI_APP_CLIENT_ID` / `CI_APP_PRIVATE_KEY` *(repository-level)* | GitHub App for the dashboard deploy (`dashboard-deploy.yml`) |
 
 - **Per-app store credentials are not GitHub secrets** — they are fetched at runtime from the app's
-  **Infisical** `/reviews` folder (`APPSTORE_*`, `GOOGLE_PLAY_*`, optional per-app `SLACK_BOT_TOKEN`).
+  **Infisical** `/reviews` folder (`APPSTORE_*`, `GOOGLE_PLAY_*`). Slack is central (one `SLACK_BOT_TOKEN`
+  + `SLACK_CHANNEL_ID` repo/environment secret), not per app.
 - `R2_CORPUS_PREFIX` (default `corpus`) optionally relocates the corpus root.
 - `dashboard-deploy.yml` is a reusable-workflow caller and cannot carry `environment: production`, so
   its `CI_APP_*` secrets must be **repository-level**.

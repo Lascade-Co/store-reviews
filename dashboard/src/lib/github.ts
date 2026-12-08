@@ -4,8 +4,10 @@ import type { Platform } from "./types"
 const OWNER = import.meta.env.VITE_GITHUB_OWNER || "Lascade-Co"
 const REPO = import.meta.env.VITE_GITHUB_REPO || "store-reviews"
 const WORKFLOW = import.meta.env.VITE_REPLY_WORKFLOW || "reply-review.yml"
-// The app-registry workflow (add / edit / pause / purge apps on R2).
+// The app-registry workflow (add / edit / pause / delete apps on R2).
 const REGISTRY_WORKFLOW = import.meta.env.VITE_REGISTRY_WORKFLOW || "app-registry.yml"
+// The review-sync workflow (dispatched for a just-added app to baseline it now).
+const SYNC_WORKFLOW = import.meta.env.VITE_SYNC_WORKFLOW || "review-sync.yml"
 const REF = import.meta.env.VITE_REPLY_REF || "main"
 
 const TOKEN_KEY = "gh_dispatch_token"
@@ -266,4 +268,14 @@ export function dispatchAppDelete(app_code: string): Promise<void> {
     `delete app ${app_code}`,
     REGISTRY_WORKFLOW,
   )
+}
+
+/**
+ * Dispatch review-sync for one app to baseline it now (used right after ADDING an
+ * app, so it records existing reviews as "seen" without waiting for the daily
+ * cron). set-matrix polls apps.json, so this can fire before the app-registry
+ * run has finished writing the app.
+ */
+export function dispatchBaselineSync(app_code: string): Promise<void> {
+  return dispatchWorkflow({ app_code }, `baseline sync ${app_code}`, SYNC_WORKFLOW)
 }

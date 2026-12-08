@@ -27,7 +27,9 @@ purge removes the app and deletes its data (see ``app_registry_action``).
 
 import json
 import logging
+import random
 import re
+import time
 
 from common import publish
 from common.state_manager import _is_missing, _is_precondition_failed, now_iso
@@ -36,7 +38,11 @@ from common.state_manager import _is_missing, _is_precondition_failed, now_iso
 LOG = logging.getLogger(__name__)
 
 APPS_FILENAME = "apps.json"
-_MAX_SAVE_ATTEMPTS = 6
+# Registry ops now run as independent parallel workflow runs (no concurrency
+# group), so several may contend on apps.json at once. The ETag reload-and-retry
+# serializes them; a generous attempt cap + jittered backoff keeps a burst from
+# livelocking on the ETag.
+_MAX_SAVE_ATTEMPTS = 10
 
 VALID_STATUSES = {"active", "paused"}
 _APPCODE_RE = re.compile(r"^[A-Za-z0-9_]{1,64}$")
@@ -199,6 +205,10 @@ def mutate(mutation) -> list[dict]:
             if not (_is_precondition_failed(exc) or (_is_missing(exc) and etag)):
                 raise
             LOG.info("apps.json changed under us; reloading and retrying (attempt %d/%d)", attempt, _MAX_SAVE_ATTEMPTS)
+            # Jittered backoff so a burst of parallel writers each wait a slightly
+            # different amount and serialize instead of colliding every retry.
+            if attempt < _MAX_SAVE_ATTEMPTS:
+                time.sleep(random.uniform(0.1, 0.4) * attempt)
     raise RuntimeError(f"Could not persist {APPS_FILENAME} after {_MAX_SAVE_ATTEMPTS} attempts")
 
 
