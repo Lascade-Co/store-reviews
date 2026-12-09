@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react"
+import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { Send, Sparkles, PencilLine, Check, RotateCcw, X, Database, Eye, Plus } from "lucide-react"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -38,8 +38,11 @@ const REPO_NAME = `${import.meta.env.VITE_GITHUB_OWNER || "Lascade-Co"}/${
   import.meta.env.VITE_GITHUB_REPO || "store-reviews"
 }`
 
-function reviewKey(review: Review): string {
-  return `${review.platform}-${review.review_id}`
+// App-scoped so the session-global drafts/dispatched maps never collide across
+// apps. Store review ids are effectively globally unique already, but folding in
+// the appcode makes the maps correct by construction regardless.
+function reviewKey(appCode: string, review: Review): string {
+  return `${appCode}:${review.platform}-${review.review_id}`
 }
 
 function appCodeFromUrl(): string {
@@ -177,7 +180,7 @@ export default function App({
   const [loading, setLoading] = useState(false)
 
   // Per-review editable reply drafts, seeded from the AI suggestion. Keyed by
-  // reviewKey (platform+review_id, globally unique), so one map spans all apps.
+  // reviewKey (appcode+platform+review_id), so one map safely spans all apps.
   const [drafts, setDrafts] = useState<Record<string, string>>({})
   const [sendingKey, setSendingKey] = useState<string | null>(null)
   const [sendingAll, setSendingAll] = useState(false)
@@ -238,14 +241,19 @@ export default function App({
           // The freshly-fetched list is the source of truth: any review still
           // present was NOT actually replied, so drop its optimistic "Replied"
           // overlay and show the Reply button again.
-          const present = new Set(data.reviews.map(reviewKey))
+          const present = new Set(data.reviews.map((r) => reviewKey(appCode, r)))
           setDispatched((prev) => new Set([...prev].filter((key) => !present.has(key))))
         }
         setDrafts((prev) => {
           const next = { ...prev }
           for (const review of data.reviews) {
-            const key = reviewKey(review)
-            if (!(key in next)) next[key] = review.suggested_reply ?? ""
+            const key = reviewKey(appCode, review)
+            // Prefer reply_text when the sync set it — the APPROVED text for a
+            // send-failed reply, or the closest-to-passing revision for a judge
+            // hold — so the human edits/sends that, not the original first draft.
+            // It's null for a normal pending review and for a safety-backstop hold,
+            // which then correctly fall back to the AI suggestion.
+            if (!(key in next)) next[key] = review.reply_text ?? review.suggested_reply ?? ""
           }
           return next
         })
@@ -315,6 +323,11 @@ export default function App({
   useEffect(() => {
     if (!selected) return
     syncUrl(selected)
+    // Drop any error from the PREVIOUS app so it doesn't leak into this view. A
+    // foreground loadApp also clears it, but a cache hit skips loadApp entirely —
+    // without this, a failed app's error would persist after switching to a
+    // successfully-cached one.
+    setError(null)
     if (!payloads[selected]) void loadApp(selected)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selected])
@@ -322,13 +335,22 @@ export default function App({
   // After a reply/batch is dispatched, re-check the store's state once the
   // workflow has had time to run (~90s). Replies that landed drop off; any that
   // failed reappear — so a partial/failed send self-corrects without a refresh.
+  const reconcileTimers = useRef<number[]>([])
   const scheduleReconcile = useCallback(() => {
     const target = selected
-    window.setTimeout(() => void loadApp(target, true), 90_000)
+    const id = window.setTimeout(() => {
+      reconcileTimers.current = reconcileTimers.current.filter((t) => t !== id)
+      void loadApp(target, true)
+    }, 90_000)
+    reconcileTimers.current.push(id)
   }, [loadApp, selected])
 
+  // Cancel any pending reconcile timers on unmount so a late refetch can't fire
+  // into a torn-down component (and they don't stack across many sends).
+  useEffect(() => () => reconcileTimers.current.forEach((t) => window.clearTimeout(t)), [])
+
   async function send(review: Review) {
-    const key = reviewKey(review)
+    const key = reviewKey(selected, review)
     const text = (drafts[key] ?? "").trim()
     if (!text) return
     if (!getToken()) {
@@ -362,10 +384,10 @@ export default function App({
 
   async function sendAll() {
     const items = (payload?.reviews ?? [])
-      .map((review) => ({ review, text: (drafts[reviewKey(review)] ?? "").trim() }))
+      .map((review) => ({ review, text: (drafts[reviewKey(selected, review)] ?? "").trim() }))
       .filter(
         ({ review, text }) =>
-          text.length > 0 && !dispatched.has(reviewKey(review)) && !review.auto_replied,
+          text.length > 0 && !dispatched.has(reviewKey(selected, review)) && !review.auto_replied,
       )
     if (items.length === 0) return
     if (!getToken()) {
@@ -385,7 +407,7 @@ export default function App({
       )
       setDispatched((prev) => {
         const next = new Set(prev)
-        for (const { review } of items) next.add(reviewKey(review))
+        for (const { review } of items) next.add(reviewKey(selected, review))
         return next
       })
       toast.add({
@@ -478,12 +500,12 @@ export default function App({
   // confirmed yet (reconcile lags ~90s). The rail badge is subtracted by this so
   // it drops the instant you reply, instead of staying stale until the refetch.
   const optimisticallyReplied = reviews.filter(
-    (review) => !review.auto_replied && dispatched.has(reviewKey(review)),
+    (review) => !review.auto_replied && dispatched.has(reviewKey(selected, review)),
   ).length
   const sendableCount = reviews.filter(
     (review) =>
-      (drafts[reviewKey(review)] ?? "").trim().length > 0 &&
-      !dispatched.has(reviewKey(review)) &&
+      (drafts[reviewKey(selected, review)] ?? "").trim().length > 0 &&
+      !dispatched.has(reviewKey(selected, review)) &&
       !review.auto_replied,
   ).length
 
@@ -660,7 +682,7 @@ export default function App({
 
               <div className="space-y-4">
                 {reviews.map((review) => {
-                  const key = reviewKey(review)
+                  const key = reviewKey(selected, review)
                   const draft = drafts[key] ?? ""
                   const isCustom =
                     draft.trim() !== (review.suggested_reply ?? "").trim() || !review.suggested_reply
