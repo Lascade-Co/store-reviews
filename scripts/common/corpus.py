@@ -152,11 +152,14 @@ def has_corpus() -> bool:
 def search(vector, *, type, rating_band, app=None, lang=None, limit=20) -> list[dict]:
     """Nearest human replies in the same band+type, preferring same lang then app.
 
-    Preference ladder (first tier with any rows wins): when ``lang`` is given it is
-    the TOP filter — same app+lang, then any app+lang; with no ``lang`` (the
-    default, and the widen call) it is same app, then any app. The gate-aware
-    widening from same-lang to any-lang lives in ``rag.retrieve_examples``: this
-    just returns [] when no same-language rows exist so the caller can widen.
+    Preference ladder (same-app rows first, then TOPPED UP with any-app rows up to
+    ``limit``): when ``lang`` is given it is the TOP filter — same app+lang, then any
+    app+lang; with no ``lang`` (the default, and the widen call) it is same app, then
+    any app. Topping up — rather than returning the first non-empty tier — means a
+    single same-app row never shadows the cross-app examples the gate needs; the
+    caller (``rag``) re-ranks the union by similarity. The gate-aware widening from
+    same-lang to any-lang lives in ``rag.retrieve_examples``: this returns [] only
+    when nothing matches so the caller can widen.
 
     NOTE: the ``lang`` column is the review's ``territory_or_language`` — a real
     language code for Google Play (``reviewerLanguage``) but a territory for the
@@ -182,15 +185,27 @@ def search(vector, *, type, rating_band, app=None, lang=None, limit=20) -> list[
         return rows
 
     # Same app first, then any app — each honoring the language filter when set.
+    # Top up across tiers (deduped by key) up to `limit` so a single same-app row
+    # can't shadow strong cross-app precedent; rag re-ranks the union by similarity.
     tiers = []
     if app:
         tiers.append(f"app = '{_escape(app)}' AND {type_band}{lang_clause}")
     tiers.append(f"{type_band}{lang_clause}")
+    results: list[dict] = []
+    seen: set = set()
     for where in tiers:
-        rows = _run(where)
-        if rows:
-            return rows
-    return []
+        for row in _run(where):
+            key = row.get("key")
+            # Dedup only on a real key (every stored row has one — it's the upsert
+            # key); never let rows with a missing key collapse into one another.
+            if key:
+                if key in seen:
+                    continue
+                seen.add(key)
+            results.append(row)
+        if len(results) >= limit:
+            break
+    return results[:limit]
 
 
 def upsert(row: dict) -> None:

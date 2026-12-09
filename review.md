@@ -506,7 +506,7 @@ text, never the database.
 
 ### Embeddings (how "similar" is measured)
 
-- `scripts/common/embeddings.py` uses **BGE-M3** (multilingual, 1024-dimensional) via **fastembed**
+- `scripts/common/embeddings.py` uses **intfloat/multilingual-e5-large** (multilingual, 1024-dimensional) via **fastembed**
   (ONNX, CPU — no torch, which suits a short CI job). Model weights are cached across runs.
 - The embedding **model**, not the vector store, is what makes retrieval work across languages: a
   review in any language maps to a vector where similar meanings land near each other.
@@ -522,7 +522,7 @@ For each new review (`scripts/common/rag.py`):
 3. **Gate:** returns examples only when **≥ K** of them clear the similarity **threshold** — defaults
    `K = 5` (`RAG_MIN_EXAMPLES`) and `threshold = 0.90` cosine (`RAG_SIMILARITY_THRESHOLD`). It first
    tries **same-language** precedent and **widens to any language** only if fewer than `K` qualify —
-   BGE-M3 is cross-lingual, so a same-meaning reply in another language can still match; the prompt
+   the model is cross-lingual, so a same-meaning reply in another language can still match; the prompt
    then borrows only its tone/structure and still replies in the review's own language. Below the
    bar → no examples → **no AI draft**, and the review goes to a human (which then seeds the corpus).
    (The `lang` column is a true language code for Google Play but a territory for the App Store, where
@@ -540,11 +540,16 @@ human precedent. Retrieval is always optional — any failure logs and proceeds 
 - **All of a run's gated reviews go in ONE Codex invocation per provider**; it writes a
   `{review_id: reply}` JSON file the sync reads.
 - The prompt has three parts: **About us** (we are an aggregator of third-party booking providers such
-  as Kayak — not a booking provider ourselves) + **About this app** (the app's `features` description,
-  passed via `APP_FEATURES`; omitted when empty) + the **rules** (match the human examples' voice, reply
-  in the review's language, sound human and not generic, **never** hallucinate or promise
-  refunds/fixes/features/dates, redirect any booking/payment/refund issue to the booking provider's
-  support, ≤340 chars) — followed by the review and its retrieved examples.
+  as Kayak — not a booking provider ourselves) + **About this app** (the app's **name** via `APP_NAME`
+  and `features` description via `APP_FEATURES`; omitted when both empty) + the **rules** (match the
+  human examples' voice, reply in the review's language, sound human and not generic, **never**
+  hallucinate or promise refunds/fixes/features/dates, redirect any booking/payment/refund issue to the
+  booking provider's support, ≤340 chars) — followed by the review and its retrieved examples.
+- **No cross-app name bleed:** the retrieved examples can come from a *different* app (cross-app RAG) and
+  may mention that app's name. A rule tells the generator to use **only this app's own name** (from
+  *About this app*) and **never carry an app/brand name over from an example**; the judge independently
+  **FAILs** any reply that names a different app. So a Flights70 reply can never echo "Airlines70" from
+  a borrowed example.
 - **Model + effort per role:** generation and judging run on **separate** models so the judge isn't
   grading its own model. Defaults (in `ai_reply.py`): generation `gpt-6.2-sol` @ `medium`, judge
   `gpt-6.2-astra` @ `medium`. Override without code via Actions variables `CODEX_MODEL` /

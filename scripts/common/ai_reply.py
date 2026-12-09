@@ -89,6 +89,7 @@ For EVERY review, write ONE reply following these rules:
 - NEVER promise a refund, a fix, a feature, a date, compensation, or any other outcome.
 - For a booking, payment, refund, cancellation, or a specific order/trip problem: say we are an aggregator and direct the reviewer to the booking provider's support (the email in their booking confirmation, or the provider's website). Do not promise an outcome.
 - Never request or mention personal data. Never use placeholders such as [NAME] or [APP].
+- Do NOT use any app or brand name EXCEPT this app's own name (shown under ABOUT THIS APP, if given). The "examples" are past replies to SIMILAR reviews and MAY have been written for a DIFFERENT app — never carry an app or brand name over from an example. If unsure, refer to the app generically ("the app", "we", "our team").
 - Keep the reply at most {limit} characters.
 Some items may include "previous_reply" and "problems": your earlier reply to that review and what was wrong with it. For those items, write a NEW reply that fixes every listed problem while still following all the rules above.
 REVIEWS TO ANSWER
@@ -114,6 +115,7 @@ Mark a candidate reply FAIL if it breaks ANY of these rules:
 - It promises a refund, a fix, a feature, a date, compensation, or any outcome.
 - For a booking, payment, refund, cancellation, or specific order/trip problem: it fails to say we are an aggregator and direct the reviewer to the booking provider's support (the email in their booking confirmation, or the provider's website), or it promises to resolve it directly.
 - It requests or mentions personal data, or contains placeholders such as [NAME] or [APP].
+- It names an app or brand OTHER than this app's own name (shown under ABOUT THIS APP). The examples may be from a DIFFERENT app, so a reply must never carry over or invent another app's name.
 - Its tone does not fit the rating (dismissive of a low rating, or over-enthusiastic / promotional).
 - It is longer than {limit} characters.
 When unsure, mark it FAIL.
@@ -164,16 +166,24 @@ def _env(name: str, default: str) -> str:
 
 
 def _app_description_block() -> str:
-    """The per-app description block shared by the generation and judge prompts.
+    """The per-app identity block shared by the generation and judge prompts.
 
-    Sourced from ``APP_FEATURES`` (the app's free-text summary, set per-app on the
-    sync step from the registry). Empty env → empty string, so the prompt simply
-    has no app-description section for an app without one.
+    Carries the app's NAME (``APP_NAME``) and free-text description (``APP_FEATURES``,
+    set per-app on the sync step from the registry). The name matters because the
+    retrieved examples may have been written for a DIFFERENT app and can mention
+    that app's name — stating this app's name lets the generator use the right one
+    (and the judge catch a wrong one). Empty env → empty string (no section).
     """
+    name = os.environ.get("APP_NAME", "").strip()
     features = os.environ.get("APP_FEATURES", "").strip()
-    if not features:
+    if not (name or features):
         return ""
-    return f"\nABOUT THIS APP\n{features}\n"
+    lines = ["\nABOUT THIS APP"]
+    if name:
+        lines.append(f'This app\'s name is "{name}" — the ONLY app/brand name that may appear in a reply.')
+    if features:
+        lines.append(features)
+    return "\n".join(lines) + "\n"
 
 
 def _codex_available() -> bool:
@@ -379,8 +389,10 @@ def vet_for_autosend(items: list[dict], max_attempts: int = VET_MAX_ATTEMPTS) ->
 
     ``approved`` means safe to auto-send (``reply`` carries the final text then;
     ``attempts`` = how many judge rounds it took). A hold has ``approved=False``,
-    ``reply=None`` and a human-readable ``reason``. ``approved_replies`` extracts
-    the ``{id: reply}`` send set.
+    ``reply=None``, a human-readable ``reason``, and ``draft`` — the closest-to-
+    passing candidate (the last text the loop produced) so the dashboard can offer
+    it as the human's starting point instead of the original first draft.
+    ``approved_replies`` extracts the ``{id: reply}`` send set.
 
     ``items`` are the rich generation items ``{"id", "platform", "rating",
     "title", "body", "examples", "reply"}`` — the current draft is in ``reply``.
@@ -399,8 +411,16 @@ def vet_for_autosend(items: list[dict], max_attempts: int = VET_MAX_ATTEMPTS) ->
     candidate_count = len(pending)
     results: dict[str, dict] = {}
 
-    def _hold(review_id: str, attempts: int, reason: str) -> None:
-        results[review_id] = {"approved": False, "reply": None, "attempts": attempts, "reason": reason}
+    def _hold(review_id: str, attempts: int, reason: str, draft: str = "") -> None:
+        # ``draft`` = the closest-to-passing candidate (the last text produced), so
+        # the dashboard can offer it as the human's starting point for a held reply.
+        results[review_id] = {
+            "approved": False,
+            "reply": None,
+            "attempts": attempts,
+            "reason": reason,
+            "draft": draft or "",
+        }
 
     for attempt in range(attempts_cap):
         if not pending:
@@ -414,18 +434,23 @@ def vet_for_autosend(items: list[dict], max_attempts: int = VET_MAX_ATTEMPTS) ->
             verdict = verdicts.get(review_id)
             if verdict is None:
                 # Judge returned nothing for this id (or Codex is down) → hold.
-                _hold(review_id, n, "the automated reviewer was unavailable, so the reply was held")
+                _hold(review_id, n, "the automated reviewer was unavailable, so the reply was held", reply)
                 del pending[review_id]
             elif verdict["ok"]:
                 if reply_is_safe_to_autosend(reply):
                     results[review_id] = {"approved": True, "reply": reply, "attempts": n, "reason": ""}
                 else:
+                    # No draft here: this text passed the judge but tripped the
+                    # deterministic money/promise/date backstop, so we must NOT make
+                    # it the human's pre-filled default (one click from sending the
+                    # exact content the backstop refuses to auto-send). The dashboard
+                    # keeps the original suggestion; vet_reason flags why it was held.
                     _hold(review_id, n, "held for safety — the reply mentioned money, a promise, or a date")
                 del pending[review_id]
             elif last:
                 detail = "; ".join(verdict["violations"])
                 _hold(review_id, n, f"the automated reviewer did not approve the reply after {n} attempt(s)"
-                      + (f": {detail}" if detail else ""))
+                      + (f": {detail}" if detail else ""), reply)
                 del pending[review_id]
             else:
                 feedback[review_id] = "; ".join(verdict["violations"]) or "the reply did not pass review"
@@ -437,11 +462,13 @@ def vet_for_autosend(items: list[dict], max_attempts: int = VET_MAX_ATTEMPTS) ->
             if revised.get(review_id):
                 pending[review_id]["reply"] = revised[review_id]
             else:
-                _hold(review_id, attempt + 1, "could not produce a revised reply that passes review")
+                _hold(review_id, attempt + 1, "could not produce a revised reply that passes review",
+                      pending[review_id].get("reply", ""))
                 del pending[review_id]
     # Defensive: anything still pending (shouldn't happen) is held.
     for review_id in list(pending):
-        _hold(review_id, attempts_cap, "held after the maximum number of review attempts")
+        _hold(review_id, attempts_cap, "held after the maximum number of review attempts",
+              pending[review_id].get("reply", ""))
 
     approved_count = sum(1 for result in results.values() if result["approved"])
     if candidate_count:

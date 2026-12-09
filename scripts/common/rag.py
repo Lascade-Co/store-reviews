@@ -56,7 +56,7 @@ def retrieve_examples(
 ) -> list[dict]:
     """Return up to ``k`` ``{"review", "reply"}`` examples, or ``[]`` when the gate
     fails. When ``lang`` is given, prefer same-language precedent and widen to any
-    language only if too few clear the gate (BGE-M3 keeps cross-lingual matches
+    language only if too few clear the gate (the multilingual embedding model keeps cross-lingual matches
     close; the reply is still written in the review's language, borrowing only the
     tone/structure from a differing-language example).
     ``ready_fn``/``embed_fn``/``search_fn`` are injectable for tests."""

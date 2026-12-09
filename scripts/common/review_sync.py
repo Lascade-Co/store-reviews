@@ -187,6 +187,12 @@ def collect_new_reviews(
                 if auto_sent:
                     entry["vet_outcome"] = "auto_sent"
                 elif vet.get("approved"):
+                    # The approved (judge-passed, possibly REVISED) reply is the
+                    # vetted-safe text. Surface it for manual send instead of the
+                    # original first draft the entry was built with at line ~135
+                    # (which the judge may have FAILED on attempt 1) — otherwise the
+                    # human manually sends the wrong, un-vetted text.
+                    entry["reply_text"] = sent_text
                     entry["vet_outcome"] = "send_failed"
                     entry["vet_reason"] = (
                         "the reply was approved but could not be sent to the store — please send it manually"
@@ -194,6 +200,13 @@ def collect_new_reviews(
                 else:
                     entry["vet_outcome"] = "held"
                     entry["vet_reason"] = vet.get("reason") or "the automated reviewer did not approve the reply"
+                    # Offer the closest-to-passing revision (the last draft the
+                    # vetting loop produced) as the human's starting point, rather
+                    # than the original first draft the judge may have rejected. The
+                    # vet_reason still explains why it was held, so the human edits
+                    # from the improved text knowing what to fix.
+                    if vet.get("draft"):
+                        entry["reply_text"] = vet["draft"]
             entries.append(entry)
         state["last_review_id"] = review_id_getter(reviews[0])
         save_state(provider, state)

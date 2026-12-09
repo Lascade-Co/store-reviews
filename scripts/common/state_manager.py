@@ -176,7 +176,7 @@ def _serialize(state: dict) -> bytes:
     # same objects prune_and_save later prunes), so stamping version/last_checked
     # onto the caller would leak those keys back. Shallow copy is enough: we only
     # read the nested reviews here, never mutate them.
-    payload = {**state, "state_version": STATE_VERSION, "last_checked": now_iso()}
+    payload = {**state, "state_version": STATE_VERSION, "last_checked": state.get("last_checked") or now_iso()}
     payload.setdefault("reviews", {})
     return (json.dumps(payload, ensure_ascii=False, indent=4) + "\n").encode("utf-8")
 
@@ -200,6 +200,13 @@ def _save_with_retry(provider: str, state: dict, before_put=None) -> None:
     bucket = _bucket()
 
     for attempt in range(1, _MAX_SAVE_ATTEMPTS + 1):
+        # Stamp "last_checked" onto the in-memory state (not just the serialized
+        # copy) so merge_states sees THIS run as current on a conflict. Without it
+        # the local side always looked stale (fresh state = None, loaded state = an
+        # old timestamp) and the remote always won, silently dropping this run's
+        # last_review_id scan-boundary on every concurrent write. (last_checked is
+        # already a state key, so this updates it rather than leaking a new one.)
+        state["last_checked"] = now_iso()
         if before_put is not None:
             before_put(state)
         body = _serialize(state)

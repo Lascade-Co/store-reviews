@@ -26,6 +26,17 @@ class StateMergeTests(unittest.TestCase):
         self.assertTrue(merged["reviews"]["r1"]["apple_reply_sent"])
         self.assertIn("r2", merged["reviews"])
 
+    def test_sync_advancement_survives_concurrent_reply_either_order(self):
+        # A sync saw a new review (advanced last_review_id, grew posted_ids). A
+        # concurrent reply run (stale last_review_id, same old posted_ids, but a
+        # NEWER last_checked) must not roll the boundary back — whichever writes last.
+        sync = {"last_review_id": "new", "last_checked": "2026-07-29T08:00:00+00:00",
+                "posted_ids": ["new", "old"], "reviews": {}}
+        reply = {"last_review_id": "old", "last_checked": "2026-07-29T08:05:00+00:00",
+                 "posted_ids": ["old"], "reviews": {}}
+        self.assertEqual(merge_states(sync, reply)["last_review_id"], "new")   # reply writes last
+        self.assertEqual(merge_states(reply, sync)["last_review_id"], "new")   # sync writes last
+
     def test_merge_preserves_google_reply_status(self):
         remote = {"reviews": {"r1": {"google_reply_sent": True, "replied_at": "2026-07-29T08:00:00+00:00"}}}
         local = {"reviews": {"r1": {"google_reply_sent": False}}}

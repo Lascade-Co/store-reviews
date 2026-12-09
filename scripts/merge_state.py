@@ -53,10 +53,23 @@ def merge_states(remote: dict, local: dict) -> dict:
             merged_posted.append(review_id)
     merged["posted_ids"] = merged_posted
 
-    if _timestamp(local.get("last_checked")) >= _timestamp(remote.get("last_checked")):
-        merged["last_review_id"] = local.get("last_review_id", remote.get("last_review_id"))
-        merged["last_checked"] = local.get("last_checked", remote.get("last_checked"))
+    # last_review_id is the scan high-water mark, advanced only by a run that saw
+    # NEW reviews (which also grows posted_ids). So keep it from the side that has
+    # seen MORE reviews: a quick reply run — which never advances the boundary nor
+    # posted_ids — then can't roll back a concurrent sync's advancement, whichever
+    # writes last. Equal counts (e.g. reply vs reply) → the fresher last_checked,
+    # then local. (Timestamp alone would be "last writer wins", which lets a reply
+    # that saved a moment after a sync overwrite the sync's advanced boundary.)
+    local_seen = len(local.get("posted_ids") or [])
+    remote_seen = len(remote.get("posted_ids") or [])
+    if local_seen > remote_seen:
+        winner = local
+    elif remote_seen > local_seen:
+        winner = remote
+    elif _timestamp(local.get("last_checked")) >= _timestamp(remote.get("last_checked")):
+        winner = local
     else:
-        merged["last_review_id"] = remote.get("last_review_id", local.get("last_review_id"))
-        merged["last_checked"] = remote.get("last_checked", local.get("last_checked"))
+        winner = remote
+    merged["last_review_id"] = winner.get("last_review_id", remote.get("last_review_id"))
+    merged["last_checked"] = winner.get("last_checked", remote.get("last_checked"))
     return merged
