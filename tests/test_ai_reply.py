@@ -75,14 +75,23 @@ class GenerateSuggestedRepliesTests(unittest.TestCase):
         return captured["prompt"]
 
     def test_app_description_included_when_app_features_set(self):
-        prompt = self._capture_prompt({"APP_FEATURES": "Compares flight prices across many airlines."})
+        prompt = self._capture_prompt({"APP_FEATURES": "Compares flight prices across many airlines.", "APP_NAME": ""})
         self.assertIn("ABOUT THIS APP", prompt)
         self.assertIn("Compares flight prices across many airlines.", prompt)
         self.assertIn("aggregator", prompt.lower())  # company context is present too
 
-    def test_app_description_omitted_when_app_features_empty(self):
-        prompt = self._capture_prompt({"APP_FEATURES": ""})
-        self.assertNotIn("ABOUT THIS APP", prompt)
+    def test_app_name_is_in_the_prompt_and_rules_forbid_other_names(self):
+        prompt = self._capture_prompt({"APP_NAME": "Flights70", "APP_FEATURES": ""})
+        self.assertIn("ABOUT THIS APP", prompt)
+        self.assertIn('"Flights70"', prompt)  # the app's own name is stated
+        # The rule telling the model not to carry over an example's app name.
+        self.assertIn("carry an app or brand name over from an example", prompt)
+
+    def test_app_description_omitted_when_app_name_and_features_empty(self):
+        prompt = self._capture_prompt({"APP_FEATURES": "", "APP_NAME": ""})
+        # The section header appears in a rule now, so check the identity CONTENT
+        # (the name line) is absent rather than the bare "ABOUT THIS APP" string.
+        self.assertNotIn("This app's name is", prompt)
         self.assertIn("aggregator", prompt.lower())  # company context still present
 
     def test_dict_wrapped_reply_is_tolerated(self):

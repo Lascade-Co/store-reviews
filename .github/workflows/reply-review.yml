@@ -216,7 +216,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ github.workspace }}/.fastembed_cache
-          key: fastembed-bge-m3-v1
+          key: fastembed-e5-large-v1
       - name: Feed / edit corpus examples
         env:
           CORPUS_ACTION: ${{ inputs.action }}

@@ -127,7 +127,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ github.workspace }}/.fastembed_cache
-          key: fastembed-bge-m3-v1
+          key: fastembed-e5-large-v1
       - name: Restore Codex auth.json
         # AI-suggested replies use the org Codex CLI authenticated by the shared
         # ChatGPT plan (no per-token OpenAI key). Same pattern as
@@ -303,7 +303,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ github.workspace }}/.fastembed_cache
-          key: fastembed-bge-m3-v1
+          key: fastembed-e5-large-v1
       - name: Consolidate pending human replies into the corpus
         env:
           FASTEMBED_CACHE_PATH: ${{ github.workspace }}/.fastembed_cache

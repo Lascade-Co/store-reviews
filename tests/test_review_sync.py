@@ -53,7 +53,8 @@ class AutoReplyTests(unittest.TestCase):
                 elif rid in approved:
                     out[rid] = {"approved": True, "reply": approved[rid], "attempts": 2, "reason": ""}
                 else:
-                    out[rid] = {"approved": False, "reply": None, "attempts": 3, "reason": "held by the reviewer"}
+                    out[rid] = {"approved": False, "reply": None, "attempts": 3,
+                                "reason": "held by the reviewer", "draft": f"{txt} (revised)"}
             return out
 
         vetter = _outcomes
@@ -161,6 +162,29 @@ class AutoReplyTests(unittest.TestCase):
         self.assertEqual(
             state["reviews"]["r1"]["last_sent_reply_hash"], reply_hash("Revised, safer reply.")
         )
+
+    def test_approved_revision_is_shown_when_send_fails(self):
+        # An approved (possibly REVISED) reply whose store send fails must surface
+        # the APPROVED text on the dashboard for manual send — not the original
+        # first draft (which the judge may have failed on attempt 1).
+        sender = Mock(side_effect=RuntimeError("store rejected"))
+        entries, _ = self._collect(
+            suggestion="Thanks!", rating=5, auto_enabled=True, reply_sender=sender,
+            approved={"r1": "Revised, safer reply."},
+        )
+        sender.assert_called_once()
+        self.assertFalse(entries[0]["auto_replied"])
+        self.assertEqual(entries[0]["vet_outcome"], "send_failed")
+        self.assertEqual(entries[0]["reply_text"], "Revised, safer reply.")
+
+    def test_held_reply_offers_the_closest_draft(self):
+        # A held reply offers the closest-to-passing draft as the human's starting
+        # point (not the original first draft); the reason still explains the hold.
+        entries, _ = self._collect(
+            suggestion="Thanks!", rating=5, auto_enabled=True, reply_sender=Mock(), approved={},
+        )
+        self.assertEqual(entries[0]["vet_outcome"], "held")
+        self.assertEqual(entries[0]["reply_text"], "Thanks! (revised)")
 
     def _save_count(self, *, suggestion, auto_enabled, reply_sender):
         """Run a 1-new-review collect and return how many times save_state fired."""

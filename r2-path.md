@@ -74,7 +74,7 @@ The pending `<key>` is `{appcode}__{store}__{reviewId}` (store = `playstore` or
 | Column | Type | Notes |
 |---|---|---|
 | `key` | string | `{appcode}__{store}__{reviewId}` — unique, upsert key |
-| `vector` | fixed_size_list<float32>[1024] | BGE-M3 embedding of the review |
+| `vector` | fixed_size_list<float32>[1024] | embedding of the review (multilingual-e5-large, 1024-dim) |
 | `review` | string | reviewer's text |
 | `reply` | string | the human reply |
 | `app` | string | appcode |
@@ -83,7 +83,7 @@ The pending `<key>` is `{appcode}__{store}__{reviewId}` (store = `playstore` or
 | `rating` | int32 | 1–5 |
 | `lang` | string | reviewer language |
 | `created_at` | string | ISO timestamp |
-| `model` | string | embedding model id (e.g. `BAAI/bge-m3`) |
+| `model` | string | embedding model id (e.g. `intfloat/multilingual-e5-large`) |
 
 ## Env vars
 
