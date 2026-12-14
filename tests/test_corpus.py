@@ -125,29 +125,33 @@ class SnapshotTests(unittest.TestCase):
         with patch("common.corpus._get_table", return_value=None):
             self.assertEqual(corpus.export_rows(), [])
 
-    def test_export_rows_selects_snapshot_columns_without_vector(self):
-        class _FakeArrow:
-            column_names = ["key", "vector", "review", "reply", "app", "type",
-                            "store", "rating", "lang", "created_at", "model", "_distance"]
+    def test_export_rows_projects_snapshot_columns_without_reading_the_vector(self):
+        # export_rows projects columns in the scan (table.to_lance().to_table),
+        # so the vector is never read off R2 — assert on what columns it requests.
+        captured: dict[str, list[str]] = {}
 
-            def __init__(self):
-                self.selected = None
-
-            def select(self, columns):
-                self.selected = columns
-                return self
-
+        class _FakeProjected:
             def to_pylist(self):
                 return [{"key": "k1", "review": "r", "reply": "p", "type": "flight"}]
 
-        arrow = _FakeArrow()
+        class _FakeSchema:
+            names = ["key", "vector", "review", "reply", "app", "type",
+                     "store", "rating", "lang", "created_at", "model", "_distance"]
+
+        class _FakeDataset:
+            schema = _FakeSchema()
+
+            def to_table(self, columns):
+                captured["columns"] = columns
+                return _FakeProjected()
+
         table = Mock()
-        table.to_arrow.return_value = arrow
+        table.to_lance.return_value = _FakeDataset()
         with patch("common.corpus._get_table", return_value=table):
             rows = corpus.export_rows()
-        self.assertNotIn("vector", arrow.selected)  # the embedding is NOT exported
-        self.assertIn("type", arrow.selected)  # but type is shown in the viewer
-        self.assertNotIn("_distance", arrow.selected)  # non-snapshot columns excluded
+        self.assertNotIn("vector", captured["columns"])  # embedding never read from storage
+        self.assertIn("type", captured["columns"])  # but type is shown in the viewer
+        self.assertNotIn("_distance", captured["columns"])  # non-snapshot columns excluded
         self.assertEqual(rows[0]["key"], "k1")
 
     def test_publish_snapshot_writes_sorted_payload_to_the_data_prefix(self):
@@ -212,6 +216,67 @@ class PendingFileTests(unittest.TestCase):
     def test_delete_pending_targets_the_object_key(self):
         corpus.delete_pending("corpus/pending/k1.json")
         self.client.delete_object.assert_called_once_with(Bucket="b", Key="corpus/pending/k1.json")
+
+
+def _fake_table(*, rows, indices=None, unindexed=0):
+    """A stand-in LanceDB table for ensure_vector_index tests."""
+    table = Mock()
+    table.count_rows.return_value = rows
+    table.list_indices.return_value = indices or []
+    table.index_stats.return_value = Mock(num_unindexed_rows=unindexed)
+    return table
+
+
+def _vector_index(name="vector_idx"):
+    idx = Mock()
+    idx.columns = ["vector"]
+    idx.name = name
+    return idx
+
+
+class EnsureVectorIndexTests(unittest.TestCase):
+    def test_below_threshold_no_index_built(self):
+        table = _fake_table(rows=corpus.ANN_MIN_ROWS - 1)
+        corpus.ensure_vector_index(table)
+        table.create_index.assert_not_called()
+
+    def test_at_threshold_builds_ivf_flat_index_with_cosine(self):
+        table = _fake_table(rows=corpus.ANN_MIN_ROWS, indices=[])
+        corpus.ensure_vector_index(table)
+        table.create_index.assert_called_once()
+        kwargs = table.create_index.call_args.kwargs
+        self.assertEqual(kwargs.get("index_type"), "IVF_FLAT")  # exact scores, not PQ
+        self.assertEqual(kwargs.get("metric"), "cosine")
+        self.assertEqual(kwargs.get("vector_column_name"), "vector")
+
+    def test_existing_index_small_tail_no_rebuild(self):
+        table = _fake_table(
+            rows=corpus.ANN_MIN_ROWS + 50,
+            indices=[_vector_index()],
+            unindexed=corpus.ANN_REINDEX_TAIL - 1,
+        )
+        corpus.ensure_vector_index(table)
+        table.create_index.assert_not_called()
+
+    def test_existing_index_large_tail_rebuilds(self):
+        table = _fake_table(
+            rows=corpus.ANN_MIN_ROWS + 5000,
+            indices=[_vector_index()],
+            unindexed=corpus.ANN_REINDEX_TAIL + 1,
+        )
+        corpus.ensure_vector_index(table)
+        table.create_index.assert_called_once()
+
+    def test_build_failure_is_swallowed(self):
+        table = _fake_table(rows=corpus.ANN_MIN_ROWS, indices=[])
+        table.create_index.side_effect = RuntimeError("index boom")
+        # Must not raise — a failed index build falls back to the flat scan.
+        corpus.ensure_vector_index(table)
+
+    def test_cold_start_no_table_is_a_noop(self):
+        # No table yet (cold start): _get_table() returns None → clean no-op.
+        with patch("common.corpus._get_table", return_value=None):
+            corpus.ensure_vector_index()
 
 
 if __name__ == "__main__":

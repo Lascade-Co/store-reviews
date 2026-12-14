@@ -38,13 +38,27 @@ class ValidateFieldsTests(unittest.TestCase):
         self.assertTrue(rec["autoreply"])  # string "true" coerced
         self.assertEqual(rec["status"], "active")
 
-    def test_control_chars_rejected_in_appname_and_type(self):
-        # appname/type are echoed into GITHUB_OUTPUT — a line break could inject
-        # an extra output line, so the gate must reject it.
+    def test_control_chars_rejected_in_appname_type_and_features(self):
+        # appname/type/features are echoed into GITHUB_OUTPUT — a line break could
+        # inject an extra output line, so the gate must reject it on every field.
         with self.assertRaises(ValueError):
             app_registry.validate_fields(self.good(appname="Acme\ninfisical_slug=evil"))
         with self.assertRaises(ValueError):
             app_registry.validate_fields(self.good(type="fli\nght"))
+        with self.assertRaises(ValueError):
+            app_registry.validate_fields(self.good(features="Flight deals\ninfisical_slug=evil"))
+
+    def test_slug_charset_enforced_but_accepts_real_infisical_slugs(self):
+        # The gate rejects anything outside [A-Za-z0-9_-]{1,128} (the slug is piped
+        # into GITHUB_OUTPUT and a third-party `with: project-slug`), yet must never
+        # reject a real Infisical slug (lowercase/digits/-/_, ≤64).
+        for bad in ("my slug", "proj.v2", "flight/prod", "", "a" * 129):
+            with self.assertRaises(ValueError):
+                app_registry.validate_fields(self.good(infisical_slug=bad))
+        for ok in ("flight-prod", "flight_prod", "app123", "a"):
+            self.assertEqual(
+                app_registry.validate_fields(self.good(infisical_slug=ok))["infisical_slug"], ok
+            )
 
     def test_bad_appcode_rejected(self):
         for bad in ("", "has space", "slash/x", "a" * 65):

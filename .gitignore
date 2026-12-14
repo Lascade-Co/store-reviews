@@ -1,3 +1,10 @@
 __pycache__/
 *.pyc
 .DS_Store
+
+# Local testing / debug scripts
+probe.py
+vector.py
+corpus_dump.json
+probe_out.txt
+probe_trace.txt

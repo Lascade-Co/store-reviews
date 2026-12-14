@@ -74,6 +74,10 @@ def main() -> int:
         )
     else:
         LOG.info("No pending corpus files; nothing to consolidate")
+    # Maintain the ANN vector index from this single-writer job (no-op until the
+    # corpus crosses RAG_ANN_MIN_ROWS; below that, retrieval uses an exact flat
+    # scan). Best-effort: ensure_vector_index swallows its own failures.
+    corpus.ensure_vector_index()
     # Refresh the dashboard "View corpus" snapshot whether or not anything was
     # folded in — keeps corpus.json fresh and creates it on first run. Best-effort:
     # a snapshot failure must not fail the sync.

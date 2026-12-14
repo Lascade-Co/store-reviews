@@ -15,6 +15,11 @@ import { fetchApps, fetchIndex } from "@/lib/data"
 import type { AppConfig } from "@/lib/types"
 
 const APPCODE_RE = /^[A-Za-z0-9_]{1,64}$/
+// Mirrors the server gate (app_registry.py `_SLUG_RE`) so a bad slug is caught
+// in the form instead of silently failing the workflow (phantom app). This set
+// is a strict superset of a real Infisical slug (lowercase/digits/-/_, ≤64), so
+// it never rejects a valid one.
+const SLUG_RE = /^[A-Za-z0-9_-]{1,128}$/
 
 const EMPTY_FORM: AppInput = {
   appcode: "",
@@ -135,14 +140,15 @@ export default function AppsManager({ onBack }: { onBack: () => void }) {
       setFormError("App name is required.")
       return
     }
-    if (!form.infisical_slug.trim()) {
-      setFormError("Infisical slug is required (the project holding this app's store keys).")
+    const slug = form.infisical_slug.trim()
+    if (!SLUG_RE.test(slug)) {
+      setFormError("Infisical slug is required (letters, digits, '-' or '_') — the project holding this app's store keys.")
       return
     }
     const payload: AppInput = {
       appcode,
       appname: form.appname.trim(),
-      infisical_slug: form.infisical_slug.trim(),
+      infisical_slug: slug,
       // Free-form, but normalize to trimmed lowercase to match the server + the
       // corpus rows (retrieval filters on the exact stored value).
       type: form.type.trim().toLowerCase(),

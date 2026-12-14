@@ -204,9 +204,11 @@ def collect_new_reviews(
                     # vetting loop produced) as the human's starting point, rather
                     # than the original first draft the judge may have rejected. The
                     # vet_reason still explains why it was held, so the human edits
-                    # from the improved text knowing what to fix.
-                    if vet.get("draft"):
-                        entry["reply_text"] = vet["draft"]
+                    # from the improved text knowing what to fix. A safety-backstop
+                    # hold (money/promise/date) deliberately passes NO draft — blank
+                    # the box so the human writes fresh, rather than leaving the
+                    # stale first draft that vet_reason no longer describes.
+                    entry["reply_text"] = vet.get("draft") or ""
             entries.append(entry)
         state["last_review_id"] = review_id_getter(reviews[0])
         save_state(provider, state)

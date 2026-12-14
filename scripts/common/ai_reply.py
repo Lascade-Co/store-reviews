@@ -210,7 +210,14 @@ def _run_codex_json(
     if not _codex_available():
         LOG.info("Codex auth not present; skipping %s", purpose)
         return None
-    cmd = ["codex", "exec", "--sandbox", "workspace-write", "--skip-git-repo-check"]
+    # `codex exec` is non-interactive: pin approval_policy=never so Codex never
+    # blocks on a human approval prompt. Without this it inherits the machine's
+    # default (on-request on codex >= 0.174), rejects the approval it can't ask
+    # for, and exits 1 — producing no reply (silent empty draft). See CLAUDE.md.
+    cmd = [
+        "codex", "exec", "--sandbox", "workspace-write", "--skip-git-repo-check",
+        "-c", 'approval_policy="never"',
+    ]
     if model:
         cmd += ["-m", model]
     if effort:

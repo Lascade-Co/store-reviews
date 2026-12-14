@@ -136,6 +136,8 @@ def validate_fields(fields: dict) -> dict:
     if isinstance(features_in, list):  # tolerate an older list-shaped payload
         features_in = ", ".join(str(f).strip() for f in features_in if str(f).strip())
     features = str(features_in or "").strip()
+    if _CONTROL_RE.search(features):
+        raise ValueError("the summary must not contain line breaks or control characters")
     if len(features) > _MAX_SUMMARY_LEN:
         raise ValueError(f"the summary must be ≤ {_MAX_SUMMARY_LEN} characters")
     status = str(fields.get("status", "active")).strip().lower() or "active"

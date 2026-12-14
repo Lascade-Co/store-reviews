@@ -208,6 +208,103 @@ def search(vector, *, type, rating_band, app=None, lang=None, limit=20) -> list[
     return results[:limit]
 
 
+# --------------------------------------------------------------------------- #
+# ANN vector index (keeps retrieval fast once the corpus is large)
+# --------------------------------------------------------------------------- #
+def _int_env(name: str, default: int) -> int:
+    try:
+        return int(os.environ.get(name, "").strip() or default)
+    except ValueError:
+        return default
+
+
+# Below ANN_MIN_ROWS the table uses an exact brute-force (flat) scan: faster and
+# 100% accurate at small scale, and IVF cannot train on too few rows. At/above it
+# the consolidation job builds an ANN index so retrieval stays sub-linear instead
+# of O(rows) per query.
+#
+# IVF_FLAT on purpose — NOT the library default IVF_PQ. PQ compresses vectors and
+# returns APPROXIMATE distances, which would corrupt rag.py's exact cosine >=
+# THRESHOLD gate (a true 0.91 could be scored 0.89 and wrongly fail, or vice
+# versa). IVF_FLAT stores full vectors, so every probed candidate gets an EXACT
+# score; only which partitions are probed is approximate — a recall knob (nprobes),
+# never the score. And because IVF clusters by similarity, the near-duplicates the
+# gate needs land in the same few partitions, so default probing finds them.
+#
+# Rows added after a build sit in an unindexed tail — still searched correctly
+# (flat scan + merge), just slower — until the tail passes ANN_REINDEX_TAIL, when
+# the next consolidation run rebuilds.
+ANN_MIN_ROWS = _int_env("RAG_ANN_MIN_ROWS", 1000)
+ANN_REINDEX_TAIL = _int_env("RAG_ANN_REINDEX_TAIL", 500)
+_VECTOR_COLUMN = "vector"
+
+
+def _vector_index_state(table) -> tuple[bool, int]:
+    """Return ``(has_vector_index, unindexed_row_count)`` for the vector column.
+
+    Defensive: any failure reading index metadata returns ``(False, 0)`` so the
+    caller simply (re)builds rather than crashing.
+    """
+    try:
+        for index in table.list_indices() or []:
+            columns = getattr(index, "columns", None) or []
+            if _VECTOR_COLUMN in columns:
+                try:
+                    stats = table.index_stats(getattr(index, "name", None))
+                    return True, int(getattr(stats, "num_unindexed_rows", 0) or 0)
+                except Exception:
+                    return True, 0
+    except Exception:
+        LOG.warning("Could not read corpus index metadata", exc_info=True)
+    return False, 0
+
+
+def ensure_vector_index(table=None) -> None:
+    """Build or refresh the ANN vector index once the corpus is large enough.
+
+    CALL ONLY FROM THE SINGLE CORPUS WRITER (the consolidation job): building an
+    index is a write, and parallel builders would race on the table manifest. This
+    is a pure optimization — EVERY failure is logged and swallowed, so the table
+    always keeps working via the exact flat scan. Below ``ANN_MIN_ROWS`` it does
+    nothing; above it, it builds the index (or rebuilds when the unindexed tail has
+    grown past ``ANN_REINDEX_TAIL``).
+    """
+    try:
+        table = table if table is not None else _get_table()
+        if table is None:
+            return
+        count = table.count_rows()
+        if count < ANN_MIN_ROWS:
+            LOG.info(
+                "Corpus has %d row(s) (< %d) — keeping exact flat search, no ANN index",
+                count, ANN_MIN_ROWS,
+            )
+            return
+        has_index, unindexed = _vector_index_state(table)
+        if has_index and unindexed < ANN_REINDEX_TAIL:
+            LOG.info(
+                "ANN index up to date (%d rows, %d unindexed < %d) — no rebuild",
+                count, unindexed, ANN_REINDEX_TAIL,
+            )
+            return
+        LOG.info(
+            "%s ANN vector index: %d row(s), %d unindexed",
+            "Rebuilding" if has_index else "Building", count, unindexed,
+        )
+        table.create_index(
+            metric="cosine",
+            vector_column_name=_VECTOR_COLUMN,
+            index_type="IVF_FLAT",
+            replace=True,
+        )
+        LOG.info("ANN vector index ready over %d row(s)", count)
+    except Exception:
+        LOG.warning(
+            "ANN index build skipped — retrieval falls back to the exact flat scan",
+            exc_info=True,
+        )
+
+
 def upsert(row: dict) -> None:
     """Insert or replace a corpus row by ``key`` (idempotent)."""
     table = _get_table(create_dim=len(row["vector"]))
@@ -226,9 +323,13 @@ def export_rows() -> list[dict]:
     table = _get_table()
     if table is None:
         return []
-    arrow = table.to_arrow()
-    columns = [name for name in _SNAPSHOT_COLUMNS if name in arrow.column_names]
-    return arrow.select(columns).to_pylist()
+    # Project the snapshot columns in the scan itself (via the underlying Lance
+    # dataset) so the 1024-dim vector is never read off R2 — reading every vector
+    # just to drop it is wasteful and scales with the corpus. The vector column is
+    # excluded by _SNAPSHOT_COLUMNS, so it is also never exported.
+    dataset = table.to_lance()
+    columns = [name for name in _SNAPSHOT_COLUMNS if name in dataset.schema.names]
+    return dataset.to_table(columns=columns).to_pylist()
 
 
 def _snapshot_key() -> str:
