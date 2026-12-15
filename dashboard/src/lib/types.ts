@@ -22,6 +22,9 @@ export interface Review {
   vet_outcome?: "auto_sent" | "held" | "send_failed"
   vet_attempts?: number
   vet_reason?: string
+  // Raw cause (verbatim) when no reply was drafted — RAG gate closed, or the
+  // Codex error. Shown above the reply box so a human sees why. Optional.
+  suggest_reason?: string | null
 }
 
 export interface AppDetails {

@@ -50,7 +50,18 @@ def _feed_key(app: str, review: str, type_: str) -> str:
     return f"feed__{type_}__{digest}"
 
 
-def feed_records(records, *, embed_fn=embeddings.embed_texts, upsert_fn=corpus.upsert) -> int:
+def _legacy_feed_key(review: str, type_: str) -> str:
+    """The PRE-app-scoped feed key (digest over the review text alone). Retained
+    only so a new seed can drop a row left under the old scheme before writing the
+    current app-scoped key — otherwise re-feeding that review would leave a
+    duplicate corpus row, skewing the >=K gate count. See ``_feed_key``."""
+    digest = hashlib.sha1(review.encode("utf-8")).hexdigest()[:12]
+    return f"feed__{type_}__{digest}"
+
+
+def feed_records(
+    records, *, embed_fn=embeddings.embed_texts, upsert_fn=corpus.upsert, delete_fn=corpus.delete
+) -> int:
     """Embed + upsert each ``{review, reply, app, type, rating, ...}`` record.
 
     Returns the number upserted. Raises ValueError on a record missing a required
@@ -71,8 +82,10 @@ def feed_records(records, *, embed_fn=embeddings.embed_texts, upsert_fn=corpus.u
         type_ = (rec.get("type") or "").strip()
         if not (review and reply and app):
             raise ValueError(f"record {index} needs non-empty review, reply, and app")
+        explicit_key = (rec.get("key") or "").strip()  # set only on edit (keyed upsert)
+        key = explicit_key or _feed_key(app, review, type_)
         obj = {
-            "key": (rec.get("key") or "").strip() or _feed_key(app, review, type_),
+            "key": key,
             "review": review,
             "reply": reply,
             "app": app,
@@ -85,6 +98,12 @@ def feed_records(records, *, embed_fn=embeddings.embed_texts, upsert_fn=corpus.u
         }
         vector = embed_fn([review])[0]
         upsert_fn(build_row(obj, vector))
+        # New seed (no explicit key): drop any row left under the pre-app-scoped
+        # key for this review so re-feeding updates in place instead of dup'ing.
+        if not explicit_key:
+            legacy = _legacy_feed_key(review, type_)
+            if legacy != key:
+                delete_fn(legacy)
         LOG.info("Fed %s (app=%s type=%s rating=%s store=%s)", obj["key"], app, type_, obj["rating"], obj["store"])
         count += 1
     LOG.info("Feed complete: %d pair(s) upserted into the corpus", count)

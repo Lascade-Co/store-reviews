@@ -13,7 +13,7 @@ class FeedRecordsTests(unittest.TestCase):
 
         count = corpus_action.feed_records(
             [{"review": "Loved the flight deals", "reply": "Thanks!", "app": "D1AS_D1IS", "type": "flight", "rating": 5}],
-            embed_fn=embed, upsert_fn=upsert,
+            embed_fn=embed, upsert_fn=upsert, delete_fn=Mock(),
         )
 
         self.assertEqual(count, 1)
@@ -51,6 +51,25 @@ class FeedRecordsTests(unittest.TestCase):
         self.assertEqual(row["lang"], "es")
         self.assertEqual(row["rating"], 1)
 
+    def test_new_seed_drops_a_legacy_scheme_row(self):
+        # A new seed (no explicit key) deletes any row left under the old,
+        # pre-app-scoped key for this review so re-feeding never duplicates.
+        delete = Mock()
+        corpus_action.feed_records(
+            [{"review": "r", "reply": "y", "app": "A", "type": "flight", "rating": 5}],
+            embed_fn=Mock(return_value=[[0.1]]), upsert_fn=Mock(), delete_fn=delete,
+        )
+        delete.assert_called_once_with(corpus_action._legacy_feed_key("r", "flight"))
+
+    def test_edit_with_explicit_key_does_not_delete_legacy(self):
+        # An edit targets a specific key; it must NOT touch the legacy-scheme row.
+        delete = Mock()
+        corpus_action.feed_records(
+            [{"review": "r", "reply": "y", "app": "A", "type": "flight", "key": "mykey"}],
+            embed_fn=Mock(return_value=[[0.1]]), upsert_fn=Mock(), delete_fn=delete,
+        )
+        delete.assert_not_called()
+
     def test_missing_required_field_raises(self):
         with self.assertRaises(ValueError):
             corpus_action.feed_records(
@@ -64,7 +83,7 @@ class FeedRecordsTests(unittest.TestCase):
         upsert = Mock()
         count = corpus_action.feed_records(
             [{"review": "r", "reply": "y", "app": "A"}],  # no type
-            embed_fn=Mock(return_value=[[0.1]]), upsert_fn=upsert,
+            embed_fn=Mock(return_value=[[0.1]]), upsert_fn=upsert, delete_fn=Mock(),
         )
         self.assertEqual(count, 1)
         self.assertEqual(upsert.call_args.args[0]["type"], "")
@@ -76,7 +95,7 @@ class FeedRecordsTests(unittest.TestCase):
                 {"review": "r1", "reply": "a", "app": "A", "type": "flight"},
                 {"review": "r2", "reply": "b", "app": "A", "type": "flight"},
             ],
-            embed_fn=Mock(return_value=[[0.1]]), upsert_fn=upsert,
+            embed_fn=Mock(return_value=[[0.1]]), upsert_fn=upsert, delete_fn=Mock(),
         )
         self.assertEqual(count, 2)
         self.assertEqual(upsert.call_count, 2)

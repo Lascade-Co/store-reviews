@@ -23,7 +23,7 @@ class AutoReplyTests(unittest.TestCase):
     every draft unchanged, {} = hold all, a dict = the revised text(s) to send.
     """
 
-    def _collect(self, *, suggestion, rating, auto_enabled, reply_sender=None, approved=None):
+    def _collect(self, *, suggestion, rating, auto_enabled, reply_sender=None, approved=None, reason=None):
         state = {"last_review_id": "r0", "reviews": {"r0": {}}, "posted_ids": ["r0"]}
         reviews = [review("r1"), review("r0")]  # r1 is new, r0 is the boundary
 
@@ -42,6 +42,13 @@ class AutoReplyTests(unittest.TestCase):
 
         # suggestion is the reply string (gate passed) or None (gate closed).
         suggestions = {"r1": suggestion} if suggestion is not None else {}
+        # When `reason` is set, drive the real provider contract: the generator
+        # returns (replies, reasons). Otherwise return a bare dict to also cover
+        # the back-compat path review_sync tolerates.
+        reasons = {"r1": reason} if reason else {}
+        generator = (
+            (lambda new: (suggestions, reasons)) if reason else (lambda new: suggestions)
+        )
 
         # The vetter returns per-id OUTCOMES: {id: {approved, reply, attempts, reason}}.
         # `approved` is None (approve all unchanged), {} (hold all), or {id: revised}.
@@ -63,7 +70,7 @@ class AutoReplyTests(unittest.TestCase):
                 "playstore", reviews, state, initial_sync=False,
                 review_id_getter=_id, normalizer=normalizer,
                 reply_sent_key="google_reply_sent", stop_at_boundary=False,
-                suggestion_generator=lambda new: suggestions,
+                suggestion_generator=generator,
                 reply_sender=reply_sender, auto_reply_enabled=auto_enabled,
                 autosend_vetter=vetter,
             )
@@ -93,6 +100,24 @@ class AutoReplyTests(unittest.TestCase):
         )
         sender.assert_called_once_with("r1", "Please contact the provider's support.")
         self.assertTrue(entries[0]["auto_replied"])
+
+    def test_suggest_reason_is_surfaced_when_no_reply_was_drafted(self):
+        # Gate closed / Codex failed → no suggestion, but the raw cause rides
+        # along on the entry so the dashboard can show why the box is empty.
+        entries, _ = self._collect(
+            suggestion=None, rating=2, auto_enabled=True,
+            reason="Codex exited 1: model_not_supported",
+        )
+        self.assertIsNone(entries[0]["suggested_reply"])
+        self.assertEqual(entries[0]["suggest_reason"], "Codex exited 1: model_not_supported")
+
+    def test_no_suggest_reason_key_when_a_reply_was_drafted(self):
+        # A review that got a draft must not carry a stale reason.
+        entries, _ = self._collect(
+            suggestion="Thanks!", rating=5, auto_enabled=False,
+            reason="should be ignored because there is a reply",
+        )
+        self.assertNotIn("suggest_reason", entries[0])
 
     def test_not_sent_when_app_not_opted_in(self):
         sender = Mock()

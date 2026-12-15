@@ -71,9 +71,8 @@ def build_index(apps: list[dict]) -> dict:
                 "updated_at": payload.get("generated_at") if isinstance(payload, dict) else None,
             }
         )
-    # Most-pending first: the rail shows what needs attention at the top.
-    # Most-pending first (apps with new reviews on top); among equal counts, the
-    # most recently updated app ranks higher.
+    # Most-pending first (apps with new reviews on top), so the rail shows what
+    # needs attention; among equal counts, the most recently updated app ranks higher.
     summaries.sort(key=lambda item: (item.get("pending", 0), item.get("updated_at") or ""), reverse=True)
     return {"generated_at": now_iso(), "apps": summaries}
 

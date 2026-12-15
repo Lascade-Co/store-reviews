@@ -192,6 +192,39 @@ def _codex_available() -> bool:
     return os.path.exists(os.path.expanduser("~/.codex/auth.json"))
 
 
+# The raw cause of the most recent Codex run that produced no reply (stderr
+# summary / exit code / parse error). Surfaced verbatim to the dashboard so an
+# operator can see WHY a reply wasn't drafted without decrypting sealed CI logs.
+# Cleared on every clean run. INVARIANT: a provider reads this through
+# failure_reasons() IMMEDIATELY after its generate_suggested_replies() call and
+# before any later Codex call (the judge/regenerate runs afterwards, in
+# review_sync's vetter), and main.py runs providers sequentially — so the value
+# always reflects that generation, with no interleaving. If a batch is ever
+# generated concurrently, replace this with an error returned in-band.
+_LAST_CODEX_ERROR = ""
+
+# Shown when a review had no sufficiently similar past replies in the corpus yet
+# (the RAG gate stayed closed) — the normal early-corpus state, not a failure.
+NO_CORPUS_REASON = (
+    "No sufficiently similar past replies in the knowledge base yet — nothing to "
+    "draft from. Write one and it seeds future suggestions."
+)
+
+
+def last_codex_error() -> str:
+    """The raw cause of the most recent Codex run that yielded no reply, or '' if
+    the last run was clean. Providers attach it to the reviews a failed batch
+    produced nothing for, so the dashboard can show it."""
+    return _LAST_CODEX_ERROR
+
+
+def failure_reasons(item_ids: list, replies: dict) -> dict:
+    """Reason map for the ids a generation batch produced no reply for — the raw
+    Codex error if the run failed, else a generic 'no usable reply' note."""
+    cause = _LAST_CODEX_ERROR or "Codex returned no usable reply for this review."
+    return {str(i): cause for i in item_ids if str(i) not in replies}
+
+
 def _run_codex_json(
     prompt: str, output_filename: str, *, purpose: str, model: str = "", effort: str = ""
 ) -> dict | None:
@@ -205,10 +238,13 @@ def _run_codex_json(
     invocation and the same prompt-free, deduplicated error logging (Codex echoes
     the whole prompt to stdout and repeats each error per retry). Codex is an
     optional enhancement, so no failure path raises; ``purpose`` names the caller
-    in the warning lines.
+    in the warning lines. On every failure it also records the cause in
+    ``_LAST_CODEX_ERROR`` for the dashboard; a clean run clears it.
     """
+    global _LAST_CODEX_ERROR
     if not _codex_available():
         LOG.info("Codex auth not present; skipping %s", purpose)
+        _LAST_CODEX_ERROR = "Codex auth not present on the runner."
         return None
     # `codex exec` is non-interactive: pin approval_policy=never so Codex never
     # blocks on a human approval prompt. Without this it inherits the machine's
@@ -239,6 +275,7 @@ def _run_codex_json(
                 data = json.load(handle)
     except subprocess.CalledProcessError as exc:
         detail = exc.stderr if (exc.stderr and str(exc.stderr).strip()) else exc.stdout
+        _LAST_CODEX_ERROR = f"Codex exited {exc.returncode}: {_summarize_stream(detail)}"
         LOG.warning(
             "Codex failed for %s (exit %s).\n--- codex error ---\n%s",
             purpose,
@@ -247,6 +284,9 @@ def _run_codex_json(
         )
         return None
     except subprocess.TimeoutExpired as exc:
+        _LAST_CODEX_ERROR = (
+            f"Codex timed out after {CODEX_TIMEOUT_SECONDS}s: {_summarize_stream(exc.stderr)}"
+        )
         LOG.warning(
             "Codex timed out after %ss for %s.\n--- codex error ---\n%s",
             CODEX_TIMEOUT_SECONDS,
@@ -255,17 +295,22 @@ def _run_codex_json(
         )
         return None
     except FileNotFoundError:
+        _LAST_CODEX_ERROR = f"Codex ran but wrote no {output_filename}."
         LOG.warning("Codex ran but wrote no %s for %s", output_filename, purpose, exc_info=True)
         return None
     except json.JSONDecodeError as exc:
+        _LAST_CODEX_ERROR = f"Codex output was not valid JSON: {exc}"
         LOG.warning("Codex output for %s was not valid JSON (%s)", purpose, exc, exc_info=True)
         return None
-    except Exception:
+    except Exception as exc:
+        _LAST_CODEX_ERROR = f"Codex invocation failed: {exc}"
         LOG.warning("Codex %s failed", purpose, exc_info=True)
         return None
     if not isinstance(data, dict):
+        _LAST_CODEX_ERROR = "Codex output was not a JSON object."
         LOG.warning("Codex %s output was not a JSON object; ignoring", purpose)
         return None
+    _LAST_CODEX_ERROR = ""  # clean run
     return data
 
 

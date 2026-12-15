@@ -18,9 +18,11 @@ on:
         required: false
         type: string
   schedule:
-    # 02:00 IST daily (cron is UTC; IST = UTC+5:30, so 02:00 IST = 20:30 UTC the
-    # previous day). Same time for every app.
-    - cron: "30 20 * * *"
+    # ~22:03 IST daily (cron is UTC; IST = UTC+5:30, so 22:03 IST = 16:33 UTC).
+    # GitHub's scheduled trigger is best-effort and runs late under load, worst at
+    # round/popular minutes — so this uses an off-peak odd minute (16:33, not :00
+    # or :30) to shorten the queue delay. Exact timing still isn't guaranteed.
+    - cron: "33 16 * * *"
 
 defaults:
   run:

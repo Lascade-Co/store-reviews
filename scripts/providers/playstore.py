@@ -15,7 +15,12 @@ from datetime import datetime, timezone
 from google.auth.transport.requests import Request
 from google.oauth2 import service_account
 
-from common.ai_reply import generate_suggested_replies, vet_for_autosend
+from common.ai_reply import (
+    NO_CORPUS_REASON,
+    failure_reasons,
+    generate_suggested_replies,
+    vet_for_autosend,
+)
 from common.rag import retrieve_examples
 from common.review_sync import collect_new_reviews
 from common.state_manager import load_state, now_iso, save_state
@@ -313,16 +318,19 @@ def _review_id(review: dict) -> str:
 _BATCH_ITEMS: dict[str, dict] = {}
 
 
-def _suggest_batch(new_reviews: list[dict]) -> dict[str, str]:
-    """RAG-gate each new review, then one Codex call → {review_id: reply_text}.
+def _suggest_batch(new_reviews: list[dict]) -> tuple[dict[str, str], dict[str, str]]:
+    """RAG-gate each new review, then one Codex call.
 
-    Only reviews that clear the gate (>= K similar human replies) are sent to
-    Codex, with those examples attached; the rest get no suggestion and go to the
-    dashboard for a human to write from scratch.
+    Returns ``(replies, reasons)``: ``{review_id: reply_text}`` for the reviews
+    that got a draft, and ``{review_id: raw_cause}`` for those that did not — a
+    gate-closed note, or the raw Codex error — so the dashboard can show WHY no
+    reply was drafted. Only reviews that clear the gate (>= K similar human
+    replies) are sent to Codex with those examples attached.
     """
     app = os.environ.get("APP_CODE", "").strip()
     app_type = os.environ.get("APP_TYPE", "").strip()
     items = []
+    reasons: dict[str, str] = {}
     for review in new_reviews:
         comment = _user_comment(review)
         rating = _rating_value(comment.get("starRating"))
@@ -330,7 +338,8 @@ def _suggest_batch(new_reviews: list[dict]) -> dict[str, str]:
         lang = str(comment.get("reviewerLanguage") or "").strip()
         examples = retrieve_examples(body, app=app, type=app_type, rating=rating, lang=lang)
         if not examples:
-            continue  # gate closed → no suggestion → manual (seeds the corpus)
+            reasons[review["reviewId"]] = NO_CORPUS_REASON  # gate closed → manual (seeds corpus)
+            continue
         items.append(
             {
                 "id": review["reviewId"],
@@ -349,8 +358,11 @@ def _suggest_batch(new_reviews: list[dict]) -> dict[str, str]:
     _BATCH_ITEMS.clear()
     _BATCH_ITEMS.update({item["id"]: item for item in items})
     if not items:
-        return {}
-    return generate_suggested_replies(items)
+        return {}, reasons
+    replies = generate_suggested_replies(items)
+    # Any gated-in review Codex still produced nothing for gets the raw failure cause.
+    reasons.update(failure_reasons([item["id"] for item in items], replies))
+    return replies, reasons
 
 
 def _vet_autosend(drafts: dict[str, str]) -> dict[str, dict]:

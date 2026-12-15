@@ -332,6 +332,20 @@ def export_rows() -> list[dict]:
     return dataset.to_table(columns=columns).to_pylist()
 
 
+def rows_for_reembed() -> list[dict]:
+    """Every row with all columns EXCEPT the embedding vector, plus ``model`` —
+    enough to rebuild a row and to spot ones embedded under an old model. Empty
+    when the table does not exist yet. The vector is reprojected out, so this does
+    not read the (large) embeddings off R2."""
+    table = _get_table()
+    if table is None:
+        return []
+    dataset = table.to_lance()
+    wanted = _SNAPSHOT_COLUMNS + ["model"]
+    columns = [name for name in wanted if name in dataset.schema.names]
+    return dataset.to_table(columns=columns).to_pylist()
+
+
 def _snapshot_key() -> str:
     prefix = publish._require_env("R2_DATA_PREFIX").strip("/")
     return f"{prefix}/{SNAPSHOT_FILENAME}"

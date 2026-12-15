@@ -65,7 +65,24 @@
       "suggested_reply": null,
       "replied": false,
       "reply_text": null,
-      "auto_replied": false
+      "auto_replied": false,
+      "suggest_reason": "No sufficiently similar past replies in the knowledge base yet — nothing to draft from. Write one and it seeds future suggestions."
+    },
+    {
+      "platform": "playstore",
+      "review_id": "demo_playstore_codexfail_05",
+      "rating": 1,
+      "title": "",
+      "body": "App keeps crashing when I search for flights, very frustrating.",
+      "reviewer": "frustrated_flyer",
+      "territory_or_language": "en",
+      "reviewed_at": "2026-09-07T18:22:00+00:00",
+      "detected_at": "2026-09-08T05:00:00+00:00",
+      "suggested_reply": null,
+      "replied": false,
+      "reply_text": null,
+      "auto_replied": false,
+      "suggest_reason": "Codex exited 1: stream error: unexpected status 400 Bad Request: {\"error\":{\"message\":\"The requested model 'gpt-6.2-sol' is not supported when using Codex with a ChatGPT account. Please use an API key from the OpenAI Platform, or choose a supported model.\",\"type\":\"invalid_request_error\",\"code\":\"model_not_supported\"}}"
     }
   ]
 }

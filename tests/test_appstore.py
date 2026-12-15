@@ -102,9 +102,11 @@ class SuggestAndVetGlueTests(unittest.TestCase):
         with patch("providers.appstore.retrieve_examples", side_effect=fake_retrieve), \
              patch("providers.appstore.generate_suggested_replies", return_value={"r1": "Thanks!"}) as gen, \
              patch.dict(os.environ, {"APP_CODE": "D1AS", "APP_TYPE": "flight"}):
-            result = _suggest_batch(reviews)
+            replies, reasons = _suggest_batch(reviews)
 
-        self.assertEqual(result, {"r1": "Thanks!"})
+        self.assertEqual(replies, {"r1": "Thanks!"})
+        self.assertIn("r2", reasons)  # gate-closed review carries a reason for the dashboard
+        self.assertNotIn("r1", reasons)  # the gated-in review got a draft, so no reason
         self.assertEqual([it["id"] for it in gen.call_args.args[0]], ["r1"])  # only gated review
         self.assertIn("r1", appstore._BATCH_ITEMS)  # cached for vetting
         self.assertNotIn("r2", appstore._BATCH_ITEMS)

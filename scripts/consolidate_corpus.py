@@ -61,6 +61,33 @@ def consolidate(pending, *, embed_fn, upsert_fn, delete_pending_fn) -> tuple[int
     return upserted, left
 
 
+def reembed_stale(
+    *, rows_fn=corpus.rows_for_reembed, embed_fn=embeddings.embed_texts, upsert_fn=corpus.upsert
+) -> int:
+    """Re-embed any corpus row whose stored ``model`` differs from the current
+    embedding model (e.g. after an EMBED_MODEL change), so old rows share the new
+    query vector space — otherwise their cosine scores against new queries are
+    meaningless and the RAG gate misfires. Best-effort, single-writer
+    (consolidation); a no-op when every row is already on the current model.
+    """
+    rows = rows_fn()
+    stale = [
+        r for r in rows
+        if (r.get("model") or "") != embeddings.MODEL_NAME and (r.get("review") or "").strip()
+    ]
+    if not stale:
+        return 0
+    try:
+        vectors = embed_fn([r["review"] for r in stale])
+        for row, vector in zip(stale, vectors):
+            upsert_fn(build_row(row, vector))  # build_row re-stamps model = current MODEL_NAME
+    except Exception:
+        LOG.warning("Could not re-embed stale-model corpus rows; leaving them for the next run", exc_info=True)
+        return 0
+    LOG.info("Re-embedded %d corpus row(s) onto the current model %s", len(stale), embeddings.MODEL_NAME)
+    return len(stale)
+
+
 def main() -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     pending = corpus.list_pending()
@@ -74,6 +101,10 @@ def main() -> int:
         )
     else:
         LOG.info("No pending corpus files; nothing to consolidate")
+    # Bring any rows embedded under an old model onto the current one BEFORE
+    # (re)building the index, so the index covers consistent vectors. Best-effort
+    # and a no-op once every row is current.
+    reembed_stale()
     # Maintain the ANN vector index from this single-writer job (no-op until the
     # corpus crosses RAG_ANN_MIN_ROWS; below that, retrieval uses an exact flat
     # scan). Best-effort: ensure_vector_index swallows its own failures.

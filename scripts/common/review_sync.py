@@ -117,7 +117,14 @@ def collect_new_reviews(
         return []
 
     new_reviews = select_new_reviews(reviews, state, review_id_getter, stop_at_boundary)
-    suggestions = suggestion_generator(new_reviews) if (new_reviews and suggestion_generator) else {}
+    gen_result = suggestion_generator(new_reviews) if (new_reviews and suggestion_generator) else {}
+    # Providers return (replies, reasons); older/test generators may return just
+    # the replies dict. `suggest_reasons` carries, verbatim, why a review got no
+    # draft (gate closed, or the raw Codex error) — surfaced on the dashboard.
+    if isinstance(gen_result, tuple):
+        suggestions, suggest_reasons = gen_result
+    else:
+        suggestions, suggest_reasons = gen_result, {}
     # Auto-send gate: only the vetter-approved (judge-passed, possibly revised)
     # replies may be sent unattended. No vetter, auto-reply off, or no drafts =>
     # nothing auto-sends and every review keeps its dashboard draft.
@@ -133,6 +140,12 @@ def collect_new_reviews(
             review_id = review_id_getter(review)
             suggested_reply = suggestions.get(review_id)
             entry = normalizer(review, suggested_reply)
+            # No draft? Carry the raw cause (gate closed / Codex error) to the
+            # dashboard so a human sees why, instead of a silently empty box.
+            if not suggested_reply:
+                reason = suggest_reasons.get(review_id)
+                if reason:
+                    entry["suggest_reason"] = reason
 
             # Auto-send only the vetter-approved (and possibly revised) reply.
             # The RAG gate selects candidates; the vetting loop confirms each is

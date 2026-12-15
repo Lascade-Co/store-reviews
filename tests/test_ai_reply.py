@@ -410,5 +410,28 @@ class ModelSelectionTests(unittest.TestCase):
         self.assertTrue(any(f'model_reasoning_effort="{ai_reply.DEFAULT_GEN_EFFORT}"' in a for a in cmd))
 
 
+class FailureReasonTests(unittest.TestCase):
+    """The raw cause carried to the dashboard when no reply is drafted."""
+
+    def test_captures_codex_exit_cause_and_clears_on_success(self):
+        err = subprocess.CalledProcessError(1, "codex", stderr="model_not_supported")
+        with patch("common.ai_reply._codex_available", return_value=True), \
+             patch("subprocess.run", side_effect=err):
+            self.assertIsNone(ai_reply._run_codex_json("p", "o.json", purpose="t"))
+        self.assertIn("model_not_supported", ai_reply.last_codex_error())  # raw cause kept
+
+        with patch("common.ai_reply._codex_available", return_value=True), \
+             patch("subprocess.run"), \
+             patch("builtins.open", unittest.mock.mock_open(read_data='{"r1": "hi"}')):
+            self.assertEqual(ai_reply._run_codex_json("p", "o.json", purpose="t"), {"r1": "hi"})
+        self.assertEqual(ai_reply.last_codex_error(), "")  # a clean run clears it
+
+    def test_failure_reasons_only_covers_ids_without_a_reply(self):
+        ai_reply._LAST_CODEX_ERROR = "boom"
+        reasons = ai_reply.failure_reasons(["a", "b", "c"], {"b": "drafted"})
+        self.assertEqual(set(reasons), {"a", "c"})  # b got a reply → no reason
+        self.assertEqual(reasons["a"], "boom")  # the raw cause, verbatim
+
+
 if __name__ == "__main__":
     unittest.main()

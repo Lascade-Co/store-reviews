@@ -768,6 +768,15 @@ export default function App({
                               {review.vet_reason ?? "please send it manually"}.
                             </p>
                           )}
+                          {!review.vet_outcome && !isAutoReplied && review.suggest_reason && (
+                            <p
+                              title={review.suggest_reason}
+                              className="line-clamp-2 cursor-help rounded-md bg-slate-100 px-2.5 py-1.5 text-[11px] leading-snug text-slate-600"
+                            >
+                              <span className="font-semibold text-slate-700">No reply drafted.</span>{" "}
+                              {review.suggest_reason}
+                            </p>
+                          )}
 
                           <Textarea
                             value={displayValue}
@@ -878,7 +887,7 @@ export default function App({
 
       {/* Feed examples dialog */}
       <Dialog open={feedDialogOpen} onOpenChange={setFeedDialogOpen}>
-        <DialogContent className="sm:max-w-lg border-slate-200 bg-white text-slate-900 shadow-xl">
+        <DialogContent className="flex max-h-[85vh] flex-col sm:max-w-lg border-slate-200 bg-white text-slate-900 shadow-xl">
           <DialogHeader>
             <DialogTitle>Feed examples into the corpus</DialogTitle>
             <DialogDescription>
@@ -887,6 +896,9 @@ export default function App({
             </DialogDescription>
           </DialogHeader>
 
+          {/* Scrollable body: a large bulk JSON paste scrolls here instead of
+              pushing the footer (Feed button) off-screen. */}
+          <div className="min-h-0 flex-1 space-y-4 overflow-y-auto pr-1">
           <div className="flex gap-2">
             <Button variant={feedMode === "single" ? "default" : "outline"} size="sm" onClick={() => setFeedMode("single")}>
               Single
@@ -942,12 +954,13 @@ export default function App({
                 onChange={(event) => setFeedBulk(event.target.value)}
                 rows={8}
                 placeholder={'[\n  {"review": "...", "reply": "...", "rating": 5}\n]'}
-                className="bg-white font-mono text-xs"
+                className="max-h-[45vh] bg-white font-mono text-xs"
               />
             </div>
           )}
 
           {feedError && <p className="text-xs font-medium text-red-500">{feedError}</p>}
+          </div>
 
           <DialogFooter>
             <Button variant="outline" onClick={() => setFeedDialogOpen(false)}>
